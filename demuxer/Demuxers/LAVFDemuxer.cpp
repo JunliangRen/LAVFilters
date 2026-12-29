@@ -510,6 +510,10 @@ trynoformat:
             m_avFormat->iformat->name, time(nullptr) - m_timeOpening));
     m_timeOpening = 0;
 
+    // Reconnect live http streams. Skip known sizes: a file would restart from the beginning.
+    if (m_avFormat->pb && avio_size(m_avFormat->pb) < 0)
+        av_opt_set_int(m_avFormat->pb, "reconnect_streamed", 1, AV_OPT_SEARCH_CHILDREN);
+
     CHECK_HR(hr = InitAVFormat(pszFileName, bForce));
 
     SAFE_CO_FREE(fileName);
@@ -2952,15 +2956,17 @@ STDMETHODIMP CLAVFDemuxer::AddStream(int streamId, bool bIsVideoEnhancementLayer
         for (unsigned int i = 0; i < m_avFormat->nb_stream_groups; i++)
         {
             if (m_avFormat->stream_groups[i]->type == AV_STREAM_GROUP_PARAMS_DOLBY_VISION &&
-                m_avFormat->stream_groups[i]->nb_streams == 2)
+                m_avFormat->stream_groups[i]->nb_entries == 2 &&
+                m_avFormat->stream_groups[i]->entries[0]->type == AV_STREAM_GROUP_ENTRY_STREAM &&
+                m_avFormat->stream_groups[i]->entries[1]->type == AV_STREAM_GROUP_ENTRY_STREAM)
             {
                 unsigned int el_idx = m_avFormat->stream_groups[i]->params.layered_video->el_index;
                 unsigned int bl_idx = !el_idx;
-                if (m_avFormat->stream_groups[i]->streams[el_idx]->index == streamId)
+                if (m_avFormat->stream_groups[i]->entries[el_idx]->stream->index == streamId)
                 {
                     bIsVideoEnhancementLayer = true;
 
-                    m_DOVI.nBLStreamId = m_avFormat->stream_groups[i]->streams[bl_idx]->index;
+                    m_DOVI.nBLStreamId = m_avFormat->stream_groups[i]->entries[bl_idx]->stream->index;
                     m_DOVI.nELStreamId = streamId;
 
                     m_DOVI.nBLNALSize =
