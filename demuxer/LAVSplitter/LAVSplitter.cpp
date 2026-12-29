@@ -984,8 +984,12 @@ HRESULT CLAVSplitter::DeliverPacket(Packet *pPacket)
                             m_rtOffset, pPacket->StreamId, pPin->m_rtPrev, rt));
                 }
             }
-            pPacket->rtStart += m_rtOffset;
-            pPacket->rtStop += m_rtOffset;
+            // Subtitle preroll can arrive before the first A/V packet establishes the TS offset.
+            if (m_rtOffset != AV_NOPTS_VALUE)
+            {
+                pPacket->rtStart += m_rtOffset;
+                pPacket->rtStop += m_rtOffset;
+            }
 
             pPin->m_rtPrev = pPacket->rtStart;
         }
@@ -996,7 +1000,7 @@ HRESULT CLAVSplitter::DeliverPacket(Packet *pPacket)
         if (pPacket->rtDTS != Packet::INVALID_TIME)
         {
             REFERENCE_TIME rtOffset =
-                (m_pDemuxer->GetContainerFlags() & LAVFMT_TS_DISCONT) ? m_rtOffset : 0;
+                (m_pDemuxer->GetContainerFlags() & LAVFMT_TS_DISCONT) && m_rtOffset != AV_NOPTS_VALUE ? m_rtOffset : 0;
             pPacket->rtDecodeTime = (REFERENCE_TIME)((pPacket->rtDTS - m_rtStart + rtOffset) / m_dRate);
         }
     }
@@ -1422,11 +1426,30 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
         IMediaControl *pControl = nullptr;
         hr = m_pGraph->QueryInterface(IID_IMediaControl, (void **)&pControl);
 
-        FILTER_STATE oldState;
+        FILTER_STATE oldState = State_Stopped;
         // Get the graph state
         // If the graph is in transition, we'll get the next state, not the previous
         hr = pControl->GetState(10, (OAFilterState *)&oldState);
         DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - IMediaControl::GetState returned %d (hr %x)", oldState, hr));
+
+        // The demux cursor can be several seconds ahead of the renderer. Restart an ARIB
+        // switch at the graph clock so the new pin gets the caption currently on screen.
+        REFERENCE_TIME rtResume = Packet::INVALID_TIME;
+        if (oldState != State_Stopped && pPin->IsSubtitlePin() &&
+            (pPin->GetActiveMediaType().subtype == MEDIASUBTYPE_ARIB_CAPTION ||
+             (!pmts.empty() && pmts.front().subtype == MEDIASUBTYPE_ARIB_CAPTION)))
+        {
+            IMediaSeeking *seeking = nullptr;
+            if (SUCCEEDED(m_pGraph->QueryInterface(&seeking)))
+            {
+                REFERENCE_TIME position;
+                if (seeking->IsUsingTimeFormat(&TIME_FORMAT_MEDIA_TIME) == S_OK &&
+                    seeking->GetCurrentPosition(&position) == S_OK && position >= 0 &&
+                    position < m_pDemuxer->GetDuration())
+                    rtResume = position;
+                seeking->Release();
+            }
+        }
 
         // Stop the filter graph
         hr = pControl->Stop();
@@ -1533,6 +1556,12 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
         }
 
     resumegraph:
+        if (rtResume != Packet::INVALID_TIME)
+        {
+            m_rtNewStart = m_rtCurrent = rtResume;
+            m_rtLastStart = m_rtLastStop = Packet::INVALID_TIME;
+            m_LastSeekers.clear();
+        }
         Unlock();
 
         // Re-start the graph
@@ -1844,9 +1873,6 @@ std::list<CSubtitleSelector> CLAVSplitter::GetSubtitleSelectors()
         SAFE_CO_FREE(buffer);
     }
 
-    // Add the "off" termination element
-    tokenList.push_back("*:off");
-
     std::regex advRegex("(?:(\\*|[[:alpha:]]+):)?" // audio language
                         "(\\*|[[:alpha:]]+)"       // subtitle language
                         "(?:\\|([fdnh]*!?[fdnh]+))?"    // flags
@@ -1929,6 +1955,12 @@ std::list<CSubtitleSelector> CLAVSplitter::GetSubtitleSelectors()
         }
     }
 
+    // Broadcast captions normally have no default disposition. Keep explicit preferences and
+    // forced/default tracks ahead of this fallback, and leave all other modes unchanged.
+    if (m_settings.subtitleMode == LAVSubtitleMode_Default && m_settings.prefSubLangs.empty())
+        selectorList.push_back({"*", "*", "", SUBTITLE_FLAG_ARIB, 0});
+
+    selectorList.push_back({"*", "off", "", 0, 0});
     return selectorList;
 }
 

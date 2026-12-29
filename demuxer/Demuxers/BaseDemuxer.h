@@ -47,6 +47,7 @@ typedef struct CSubtitleSelector
 #define SUBTITLE_FLAG_VIRTUAL 0x0080
 
 // Values above 0xFF are special
+#define SUBTITLE_FLAG_ARIB 0x4000
 #define SUBTITLE_FLAG_PGS 0x8000
     DWORD dwFlagsSet;
     DWORD dwFlagsNot;

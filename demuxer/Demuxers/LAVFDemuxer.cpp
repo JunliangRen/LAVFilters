@@ -514,6 +514,7 @@ trynoformat:
     if (m_avFormat->pb && avio_size(m_avFormat->pb) < 0)
         av_opt_set_int(m_avFormat->pb, "reconnect_streamed", 1, AV_OPT_SEARCH_CHILDREN);
 
+    m_bLocalFile = (!byteContext || bFileSource) && pszFileName && !PathIsNetworkPathW(pszFileName);
     CHECK_HR(hr = InitAVFormat(pszFileName, bForce));
 
     SAFE_CO_FREE(fileName);
@@ -1021,6 +1022,8 @@ done:
 
 void CLAVFDemuxer::CleanupAVFormat()
 {
+    FlushARIB();
+    m_bLocalFile = false;
     FlushMVCExtensionQueue();
     if (m_avFormat)
     {
@@ -1056,6 +1059,9 @@ HRESULT CLAVFDemuxer::SetActiveStream(StreamType type, int pid)
 
     if (type == audio)
         UpdateForcedSubtitleStream(pid);
+
+    if (type == subpic && pid != m_dActiveStreams[subpic])
+        FlushARIB();
 
     hr = __super::SetActiveStream(type, pid);
 
@@ -1528,6 +1534,13 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
 {
     CheckPointer(ppPacket, E_POINTER);
 
+    if (!m_aribPreroll.empty())
+    {
+        *ppPacket = m_aribPreroll.front().release();
+        m_aribPreroll.pop_front();
+        return S_OK;
+    }
+
     // If true, S_FALSE is returned, indicating a soft-failure
     bool bReturnEmpty = false;
 
@@ -1828,6 +1841,19 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
         if (pkt.flags & AV_PKT_FLAG_CORRUPT)
             DbgLog((LOG_TRACE, 10, L"::GetNextPacket() - Signaling Discontinuinty because of corrupt package"));
 #endif
+
+        if (m_rtARIBPrerollEnd != Packet::INVALID_TIME && stream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION &&
+            pPacket->rtStart != Packet::INVALID_TIME)
+        {
+            // Do not deliver the old TIME sequence again from the video keyframe preroll.
+            if (pPacket->rtStart <= m_rtARIBPrerollEnd)
+            {
+                delete pPacket;
+                av_packet_unref(&pkt);
+                return S_FALSE;
+            }
+            m_rtARIBPrerollEnd = Packet::INVALID_TIME;
+        }
 
         if (pPacket->rtStart != AV_NOPTS_VALUE)
             m_rtCurrent = pPacket->rtStart;
@@ -2202,6 +2228,16 @@ retry:
 
     FlushOnSeek();
 
+    const unsigned sub = m_dActiveStreams[subpic];
+    if (ret >= 0 && rTime > 0 && sub < m_avFormat->nb_streams &&
+        m_avFormat->streams[sub]->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION)
+    {
+        // An unsupported subtitle pin may have a default selection but no downstream renderer.
+        std::unique_ptr<CMediaType> connected(m_pSettings->GetOutputMediatype(sub));
+        if (connected)
+            ProbeARIB(m_avFormat->streams[sub], rTime);
+    }
+
     return S_OK;
 }
 
@@ -2423,6 +2459,7 @@ STDMETHODIMP CLAVFDemuxer::Reset()
 
 void CLAVFDemuxer::FlushOnSeek()
 {
+    FlushARIB();
     for (unsigned i = 0; i < m_avFormat->nb_streams; i++)
     {
         init_parser(m_avFormat, m_avFormat->streams[i]);
@@ -2930,6 +2967,14 @@ STDMETHODIMP CLAVFDemuxer::AddStream(int streamId, bool bIsVideoEnhancementLayer
     stream s;
     s.pid = streamId;
 
+    // ISDB may only announce the language in the caption management group.
+    if (pStream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION)
+    {
+        const AVDictionaryEntry *language = av_dict_get(pStream->metadata, "language", nullptr, 0);
+        if (!language || !language->value[0] || !strcmp(language->value, "und"))
+            ProbeARIB(pStream, Packet::INVALID_TIME);
+    }
+
     // Extract language
     const char *lang = nullptr;
     if (AVDictionaryEntry *dictEntry = av_dict_get(pStream->metadata, "language", nullptr, 0))
@@ -2949,6 +2994,8 @@ STDMETHODIMP CLAVFDemuxer::AddStream(int streamId, bool bIsVideoEnhancementLayer
     const char *title = lavf_get_stream_title(pStream);
     if (title)
         s.trackName = title;
+    if (s.trackName.empty() && pStream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION)
+        s.trackName = "ARIB";
 
     // determine if the stream is an EL stream
     if (bIsVideoEnhancementLayer == false && pStream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
@@ -3806,6 +3853,8 @@ const CBaseDemuxer::stream *CLAVFDemuxer::SelectSubtitleStream(std::list<CSubtit
                  ((it->dwFlagsSet & SUBTITLE_FLAG_FORCED) && streamIsForced) ||
                  ((it->dwFlagsSet & SUBTITLE_FLAG_IMPAIRED) && streamIsImpaired) ||
                  ((it->dwFlagsSet & SUBTITLE_FLAG_PGS) && streamIsPgsFormat) ||
+                 ((it->dwFlagsSet & SUBTITLE_FLAG_ARIB) && m_bMPEGTS &&
+                  m_avFormat->streams[sit->pid]->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION) ||
                  ((it->dwFlagsSet & SUBTITLE_FLAG_NORMAL) && streamIsNormal)
                 );
 
