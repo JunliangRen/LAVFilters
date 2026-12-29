@@ -27,7 +27,9 @@ fi
 mkdir -p "$deps_root" "$prefix/include" "$prefix/lib/pkgconfig"
 
 checkout_source() {
-    local name=$1 url=$2 revision=$3 patch_file=${4:-}
+    local name=$1 url=$2 revision=$3 patch_file i
+    shift 3
+    local patches=("$@")
     local directory="$deps_root/$name"
     local new_checkout=0
     if [[ ! -d "$directory/.git" ]]; then
@@ -40,11 +42,13 @@ checkout_source() {
         git -C "$directory" fetch origin "$revision"
     fi
     if [[ "$new_checkout" == 0 ]]; then
-        # Only undo our exact dependency patch; never discard unrelated source edits.
-        if [[ -n "$patch_file" ]] &&
-            tr -d '\r' < "$patch_file" | git -C "$directory" apply --reverse --check - 2>/dev/null; then
-            tr -d '\r' < "$patch_file" | git -C "$directory" apply --reverse -
-        fi
+        # Undo only our known patches, in reverse order, before checking for local edits.
+        for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+            patch_file=${patches[i]}
+            if tr -d '\r' < "$patch_file" | git -C "$directory" apply --reverse --check - 2>/dev/null; then
+                tr -d '\r' < "$patch_file" | git -C "$directory" apply --reverse -
+            fi
+        done
         git -C "$directory" diff --quiet
         git -C "$directory" diff --cached --quiet
     fi
@@ -52,15 +56,16 @@ checkout_source() {
     # Upstream version scripts count origin/master, so pin it to the build revision.
     git -C "$directory" update-ref refs/remotes/origin/master "$revision"
     [[ "$(git -C "$directory" rev-parse HEAD)" == "$revision" ]]
-    if [[ -n "$patch_file" ]]; then
+    for patch_file in "${patches[@]}"; do
         tr -d '\r' < "$patch_file" | git -C "$directory" apply --check -
         tr -d '\r' < "$patch_file" | git -C "$directory" apply -
-    fi
+    done
 }
 
-checkout_source davs2-8bit "$DAVS2_8BIT_REPOSITORY" "$DAVS2_8BIT_REVISION"
+aec_patch="$repo_root/thirdparty/davs2-patches/thread-safe-aec.patch"
+checkout_source davs2-8bit "$DAVS2_8BIT_REPOSITORY" "$DAVS2_8BIT_REVISION" "$aec_patch"
 checkout_source davs2-10bit "$DAVS2_10BIT_REPOSITORY" "$DAVS2_10BIT_REVISION" \
-    "$repo_root/thirdparty/davs2-patches/fixed-10bit-state.patch"
+    "$repo_root/thirdparty/davs2-patches/fixed-10bit-state.patch" "$aec_patch"
 checkout_source uavs3d https://github.com/uavs3/uavs3d.git "$UAVS3D_REVISION"
 
 # The 10-bit extension must share the official 8-bit API's exact public layout.

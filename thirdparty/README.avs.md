@@ -25,6 +25,11 @@ The two pinned implementations are compiled separately:
 - `libdavs2_10.a`: 10-bit build, six `lav_davs2_10_decoder_*` entrypoints declared
   in `davs2_10.h`, using the same `davs2_*_t` argument types.
 
+`davs2-patches/thread-safe-aec.patch` applies to both backends. Each uses
+its own Windows `InitOnceExecuteOnce` guard to finish building both arithmetic
+decoder context tables before any worker reads them. This also protects the
+first decode when multiple instances start at the same time.
+
 `davs2-patches/fixed-10bit-state.patch` is applied only to the 10-bit source:
 it permits the existing 10-bit configure path, initializes the global pixel
 limits to compile-time 10-bit constants, and rejects sequences with another
@@ -52,8 +57,8 @@ archives, checks their full static dependency closure, and opens/closes one
 decoder of each depth. The `davs2.pc` file links both archives and closes the
 static C++/thread runtime dependencies.
 
-The script reverses only its exact known dependency patch before reusing a
-checkout, then requires that tracked source be clean. It aborts for unrelated
+The script reverses only its known dependency patches in reverse order before
+reusing a checkout, then requires that tracked source be clean. It aborts for unrelated
 source edits. Source checkouts, configure/build logs and symbol maps remain in
 the cache for inspection. Installed text files use CRLF line endings.
 

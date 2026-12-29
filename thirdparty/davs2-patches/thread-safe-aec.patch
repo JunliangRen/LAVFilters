@@ -1,0 +1,35 @@
+--- a/source/common/aec.cc
++++ b/source/common/aec.cc
+@@ -292,7 +292,6 @@
+ /* ---------------------------------------------------------------------------
+  */
+-void init_aec_context_tab(void)
+-{
+-    static bool_t b_inited = 0;
++static BOOL CALLBACK build_aec_context_tab(PINIT_ONCE, PVOID, PVOID *)
++{
+     context_t ctx_i;
+     context_t ctx_o;
+@@ -300,9 +299,4 @@
+     int mps;
+
+-    if (b_inited != 0) {
+-        return;
+-    }
+-    /* init context table */
+-    b_inited = 1;
+     ctx_i.v = 0;
+     ctx_o.v = 0;
+@@ -348,4 +342,12 @@
+         }
+     }
++    return TRUE;
++}
++
++void init_aec_context_tab(void)
++{
++    // Publish both tables together before any decoder starts reading them.
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    InitOnceExecuteOnce(&once, build_aec_context_tab, NULL, NULL);
+ }
+ #endif
