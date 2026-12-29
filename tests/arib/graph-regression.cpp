@@ -16,6 +16,7 @@
 #include "../../demuxer/Demuxers/ARIBCaption.h"
 #include <initguid.h>
 #include "moreuuids.h"
+#include "IGraphRebuildDelegate.h"
 
 HINSTANCE g_hInst = nullptr;
 DWORD g_amPlatform = VER_PLATFORM_WIN32_NT;
@@ -25,6 +26,7 @@ namespace
 // Verify the wire subtype independently of the implementation.
 constexpr GUID Arib = {0x7524a2c6, 0xeba4, 0x45e0, {0x8a, 0x5d, 0x35, 0x0b, 0xe4, 0x31, 0x18, 0x7c}};
 constexpr REFERENCE_TIME Second = 10000000;
+constexpr REFERENCE_TIME Millisecond = Second / 1000;
 unsigned failures = 0;
 
 void Check(HRESULT hr, const char *operation)
@@ -112,6 +114,8 @@ Tracks Inspect(IAMStreamSelect *select)
     return tracks;
 }
 
+enum class Rejection { None, Query, Connect, AribOnly };
+
 // Capture compressed video only to prove that each bounded seek actually played.
 // Receive sees preroll samples too, unlike a renderer that drops negative timestamps.
 struct Input final : CBaseInputPin
@@ -119,13 +123,16 @@ struct Input final : CBaseInputPin
     bool subtitle;
     CAMEvent eos, flowing, resume, started;
     std::atomic<bool> hold{false};
+    bool cancelOnFlush = false, firstArib = false;
+    std::atomic<Rejection> rejection{Rejection::None};
+    std::atomic<bool> rejected{false};
     std::atomic<REFERENCE_TIME> last{0};
     REFERENCE_TIME segment = -1;
     unsigned count = 0;
     bool valid = true;
     struct Packet
     {
-        REFERENCE_TIME time;
+        REFERENCE_TIME time, stop;
         std::vector<BYTE> data;
         ARIB::PacketInfo info;
     };
@@ -138,8 +145,32 @@ struct Input final : CBaseInputPin
     {
     }
 
+    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE *type) override
+    {
+        // Keep the two failure paths independent. Query rejects even though a forced
+        // connection would succeed. Connect fails only after a positive QueryAccept.
+        if (type && type->subtype == Arib)
+        {
+            if (rejection == Rejection::Query)
+            {
+                rejected = true;
+                return S_FALSE;
+            }
+            if (rejection == Rejection::Connect)
+                return S_OK;
+        }
+        return CBaseInputPin::QueryAccept(type);
+    }
+
     HRESULT CheckMediaType(const CMediaType *type) override
     {
+        const auto mode = rejection.load();
+        if (subtitle && ((mode == Rejection::AribOnly && type->subtype != Arib) ||
+                         (mode == Rejection::Connect && type->subtype == Arib)))
+        {
+            rejected = true;
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        }
         return type->majortype == (subtitle ? MEDIATYPE_Subtitle : MEDIATYPE_Video) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
     }
 
@@ -147,11 +178,12 @@ struct Input final : CBaseInputPin
     {
         eos.Reset();
         segment = start;
-        started.Set();
         packets.clear();
         count = 0;
+        firstArib = false;
         last = 0;
         valid = true;
+        started.Set();
         return CBaseInputPin::NewSegment(start, stop, rate);
     }
 
@@ -159,6 +191,13 @@ struct Input final : CBaseInputPin
     {
         resume.Set();
         return CBaseInputPin::BeginFlush();
+    }
+
+    bool WaitForFlush()
+    {
+        resume.Reset();
+        flowing.Set();
+        return resume.Wait(5000);
     }
 
     STDMETHODIMP Receive(IMediaSample *sample) override
@@ -177,14 +216,18 @@ struct Input final : CBaseInputPin
         {
             last = start;
             // Hold one frame until Enable flushes the graph. This prevents a fast sink from reaching EOS first.
-            if (start >= 2 * Second && hold.exchange(false))
-            {
-                resume.Reset();
-                flowing.Set();
-                if (!resume.Wait(5000))
-                    return VFW_E_TIMEOUT;
-            }
+            if (start >= 2 * Second && hold.exchange(false) && !WaitForFlush())
+                return VFW_E_TIMEOUT;
             return S_OK;
+        }
+        if (count == 1)
+        {
+            AM_MEDIA_TYPE *type = nullptr;
+            if (sample->GetMediaType(&type) == S_OK && type)
+            {
+                firstArib = type->majortype == MEDIATYPE_Subtitle && type->subtype == Arib && Japanese(*type);
+                DeleteMediaType(type);
+            }
         }
         BYTE *data = nullptr;
         long size = sample->GetActualDataLength();
@@ -205,7 +248,12 @@ struct Input final : CBaseInputPin
             return S_OK;
         }
         printf(" management=%d text=%d duration_ms=%lld\n", info.management, info.text, info.durationMs);
-        packets.push_back({start, {data, data + size}, info});
+        packets.push_back({start, stop, {data, data + size}, info});
+        if (hold.exchange(false))
+        {
+            const HRESULT result = cancelOnFlush ? S_FALSE : S_OK;
+            return WaitForFlush() ? result : VFW_E_TIMEOUT;
+        }
         return S_OK;
     }
 
@@ -219,7 +267,21 @@ struct Input final : CBaseInputPin
 struct Sink final
     : private CCritSec
     , CBaseFilter
+    , IAMGraphBuilderCallback
+    , IGraphRebuildDelegate
 {
+    DECLARE_IUNKNOWN;
+    // Do not let graph repairs insert any registered third-party filter.
+    STDMETHODIMP SelectedFilter(IMoniker *) override { return E_FAIL; }
+    STDMETHODIMP CreatedFilter(IBaseFilter *) override { return E_FAIL; }
+
+    unsigned rebuilds = 0;
+    STDMETHODIMP RebuildPin(IFilterGraph *, IPin *) override
+    {
+        ++rebuilds;
+        return S_FALSE; // The splitter must attach the type to the next sample.
+    }
+
     Input video, sub;
     // The graph manager adds the segment start to this stream-relative video timestamp on reconnect.
     struct Position final : CPosPassThru
@@ -240,6 +302,10 @@ struct Sink final
     } position;
     STDMETHODIMP NonDelegatingQueryInterface(REFIID id, void **out) override
     {
+        if (id == IID_IGraphRebuildDelegate)
+            return GetInterface(static_cast<IGraphRebuildDelegate *>(this), out);
+        if (id == IID_IAMGraphBuilderCallback)
+            return GetInterface(static_cast<IAMGraphBuilderCallback *>(this), out);
         if (id == IID_IMediaSeeking)
             return position.NonDelegatingQueryInterface(id, out);
         return CBaseFilter::NonDelegatingQueryInterface(id, out);
@@ -257,6 +323,7 @@ struct Sink final
 
 // Payload signatures in the NHK fixture, independent of any rewritten TIME controls.
 constexpr BYTE Note[] = {0x7d, 0x7a, 0x21, 0x41};
+constexpr BYTE UntimedNoteEnd[] = {0x7d, 0x7a, 0x21, 0x41, 0xe0, 0x40};
 constexpr BYTE Dialogue[] = {0x3e, 0x65, 0x47, 0x72, 0x40, 0x50, 0x4b, 0x28};
 
 template <size_t N> bool Contains(const std::vector<BYTE> &data, const BYTE (&pattern)[N])
@@ -264,7 +331,7 @@ template <size_t N> bool Contains(const std::vector<BYTE> &data, const BYTE (&pa
     return std::search(data.begin(), data.end(), std::begin(pattern), std::end(pattern)) != data.end();
 }
 
-void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks)
+void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks, Rejection rejection, bool delegated = false)
 {
     CComPtr<IGraphBuilder> graph;
     Check(graph.CoCreateInstance(CLSID_FilterGraph), "FilterGraph");
@@ -273,7 +340,12 @@ void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks)
     auto *sink = new Sink(&hr);
     CComPtr<IBaseFilter> owner(sink);
     Check(hr, "sink");
+    CComQIPtr<IObjectWithSite> site(graph);
+    if (!site)
+        Check(E_NOINTERFACE, "graph site");
+    Check(site->SetSite(static_cast<IAMGraphBuilderCallback *>(sink)), "set graph callback");
     Check(graph->AddFilter(owner, L"Capture"), "add sink");
+    sink->sub.rejection = rejection;
     for (auto *input : {&sink->video, &sink->sub})
     {
         CComPtr<IPin> output;
@@ -305,13 +377,16 @@ void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks)
                "sample timestamps in range");
     };
 
-    auto run = [&](int seconds, int length) {
-        REFERENCE_TIME start = seconds * Second, stop = (seconds + length) * Second;
-        printf("seek=%d length=%d\n", seconds, length);
+    auto run = [&](int seconds, REFERENCE_TIME duration, REFERENCE_TIME fraction = 0) {
+        REFERENCE_TIME start = seconds * Second + fraction, stop = start + duration;
+        printf("seek=%d.%07lld duration_ms=%lld\n", seconds, fraction, duration / Millisecond);
         Check(seek->SetPositions(&start, AM_SEEKING_AbsolutePositioning, &stop, AM_SEEKING_AbsolutePositioning),
               "seek");
         Check(control->Run(), "Run");
         wait(start);
+        Expect(std::all_of(packets.begin(), packets.end(),
+                           [duration](const auto &p) { return p.time < duration && p.stop <= duration; }),
+               "no subtitle samples beyond the explicit stop");
     };
 
     auto checkConnection = [&](bool on) {
@@ -323,31 +398,180 @@ void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks)
         int index = on ? tracks.arib : tracks.off;
         Check(select->Enable(index, AMSTREAMSELECTENABLE_ENABLE), "switch");
         Expect(Inspect(select).active == index, "switched track");
-        checkConnection(on);
+        if (!delegated)
+            checkConnection(on);
     };
+    auto management = [&] {
+        return !packets.empty() && packets.front().info.management && !strcmp(packets.front().info.language, "jpn") &&
+               packets.front().time >= -Second / 20 && packets.front().time <= Second / 20;
+    };
+    auto restored = [&](const auto &signature, int duration) {
+        if (packets.size() < 2 || !management())
+            return false;
+        const auto &statement = packets[1];
+        return statement.info.text && packets.front().time <= statement.time && statement.time <= Second / 20 &&
+               Contains(statement.data, signature) && statement.info.durationMs == duration &&
+               std::none_of(packets.begin() + 2, packets.end(), [](const auto &p) { return p.info.text; });
+    };
+    auto clear = [&] {
+        return management() && std::none_of(packets.begin(), packets.end(), [](const auto &p) { return p.info.text; });
+    };
+
+    if (delegated)
+    {
+        checkConnection(false);
+        CComQIPtr<IObjectWithSite> sourceSite(source);
+        if (!sourceSite)
+            Check(E_NOINTERFACE, "source site");
+        Check(sourceSite->SetSite(static_cast<IGraphRebuildDelegate *>(sink)), "set rebuild delegate");
+
+        // The off track sends no packets, so several changes can precede the first delivery.
+        toggle(true);
+        toggle(false);
+        toggle(true);
+        run(125, Second);
+        Expect(sink->rebuilds >= 2 && sink->sub.firstArib && restored(Dialogue, -1),
+               "delegated switches deliver Japanese ARIB on the first management sample");
+        Check(control->Stop(), "Stop");
+        toggle(false);
+        run(121, 5 * Second);
+        Expect(sink->sub.count == 0, "delegated off track sends no samples");
+        Check(control->Stop(), "Stop");
+
+        auto holdFirst = [&](bool cancel) {
+            toggle(true);
+            sink->sub.cancelOnFlush = cancel;
+            sink->sub.hold = true;
+            REFERENCE_TIME start = 125 * Second, stop = start + 2 * Second;
+            Check(seek->SetPositions(&start, AM_SEEKING_AbsolutePositioning, &stop, AM_SEEKING_AbsolutePositioning),
+                  "seek before first delegated sample");
+            Check(control->Run(), "Run");
+            if (!sink->sub.flowing.Wait(5000))
+                Check(VFW_E_TIMEOUT, "waiting for delegated delivery");
+            Expect(sink->sub.firstArib, "held sample carries ARIB");
+        };
+        // Reject the in-flight sample during seek. The new segment still needs its type.
+        holdFirst(true);
+        run(126, Second);
+        Expect(sink->sub.firstArib && restored(Dialogue, -1), "seek retries the interrupted ARIB type change");
+        Check(control->Stop(), "Stop");
+        toggle(false);
+        // Finish Receive successfully during Stop. Waiting on the graph lock here would deadlock.
+        holdFirst(false);
+        toggle(false);
+        Check(control->Stop(), "Stop");
+        Check(sourceSite->SetSite(nullptr), "release rebuild delegate");
+        return;
+    }
+
+    if (rejection == Rejection::AribOnly)
+    {
+        checkConnection(true);
+        hr = select->Enable(tracks.off, AMSTREAMSELECTENABLE_ENABLE);
+        const bool disabled = SUCCEEDED(hr) && Inspect(select).active == tracks.off && sink->sub.IsConnected();
+        Expect(disabled, "ARIB-only renderer can disable subtitles without disconnecting");
+        if (!disabled)
+            return;
+        checkConnection(true); // No samples need the synthetic UTF8 off type.
+        run(121, 5 * Second);
+        Expect(sink->sub.count == 0, "ARIB-only renderer receives no disabled samples");
+        Check(control->Stop(), "Stop");
+        toggle(true);
+        run(125, Second);
+        Expect(restored(Dialogue, -1), "ARIB-only renderer restores dialogue after re-enabling");
+        Check(control->Stop(), "Stop");
+        return;
+    }
+
+    // Exercise a running graph so a successful Run() cannot mask a failed reconnect.
+    if (rejection != Rejection::None)
+    {
+        checkConnection(false);
+        run(121, 5 * Second);
+        hr = select->Enable(tracks.arib, AMSTREAMSELECTENABLE_ENABLE);
+        printf("rejected at %s hr=0x%08lx\n", rejection == Rejection::Query ? "QueryAccept" : "ReceiveConnection", hr);
+        Expect(sink->sub.rejected && FAILED(hr), "renderer rejection fails the switch");
+        Expect(Inspect(select).active == tracks.off, "renderer rejection keeps the old selection");
+        CMediaType type;
+        const bool connected = sink->sub.ConnectionMediaType(&type) == S_OK && type.subtype == MEDIASUBTYPE_UTF8;
+        Expect(connected, "renderer rejection keeps the old connection");
+        Check(control->Stop(), "Stop");
+        if (connected)
+        {
+            run(125, Second);
+            Expect(packets.empty(), "rejected switch leaves subtitle delivery disabled");
+            Check(control->Stop(), "Stop");
+            sink->sub.rejection = Rejection::None;
+            toggle(true);
+            run(125, Second);
+            Expect(restored(Dialogue, -1), "subtitles can be enabled after a rejected switch");
+            Check(control->Stop(), "Stop");
+        }
+        return;
+    }
+
     if (tracks.active != tracks.arib)
         toggle(true);
     else
         checkConnection(true);
-
-    auto restored = [&](const auto &signature, int duration) {
-        auto it = std::find_if(packets.begin(), packets.end(), [](const auto &p) { return p.info.text; });
-        return it != packets.end() && it != packets.begin() && packets.front().info.management &&
-               !strcmp(packets.front().info.language, "jpn") && packets.front().time >= -Second / 20 &&
-               packets.front().time <= it->time && it->time <= Second / 20 && Contains(it->data, signature) &&
-               it->info.durationMs == duration;
-    };
-    run(1590, 4);
+    run(1590, 4 * Second);
     Expect(restored(Note, 72700), "26:30 restores the 25:26.397 musical note with 72.7 seconds remaining");
     // In this VBR recording the cue is about 277 MiB behind this position.
-    run(1661, 1);
+    run(1661, Second);
     Expect(restored(Note, 1700), "27:41 restores the final 1.7 seconds of the musical note");
-    run(115, 4);
-    Expect(std::none_of(packets.begin(), packets.end(), [](const auto &p) { return p.info.text; }),
-           "01:55 does not replay an expired statement");
-    run(125, 1);
+    run(1663, Second);
+    Expect(clear(), "27:43 does not restore the expired musical note");
+    for (int seconds : {315, 2030})
+    {
+        run(seconds, Second);
+        Expect(restored(Note, -1) && packets[1].data.size() == 81 &&
+                   !memcmp(packets[1].data.data() + 81 - sizeof(UntimedNoteEnd), UntimedNoteEnd, sizeof(UntimedNoteEnd)),
+               "long untimed musical note retains its original size, payload suffix and CRC");
+    }
+    run(115, 4 * Second);
+    Expect(clear(), "01:55 does not replay an expired statement");
+    run(125, Second);
     Expect(restored(Dialogue, -1), "02:05 restores the 02:03.896 dialogue");
-    run(1524, 5);
+
+    // A PES with a future timestamp can precede the video seek point in file order.
+    // Check the original CRC and timestamp, and count duplicates across both delivery paths.
+    auto once = [&](REFERENCE_TIME time, size_t bytes, unsigned crc) {
+        unsigned matches = 0;
+        bool timed = false;
+        for (const auto &p : packets)
+        {
+            // Management groups repeat verbatim, including the recovery copy at segment start.
+            if (p.info.management && (p.time <= Second / 20 || p.time >= Second / 2))
+                continue;
+            if (p.data.size() == bytes && p.data[bytes - 2] == (crc >> 8) && p.data.back() == (crc & 255))
+            {
+                ++matches;
+                timed = p.time >= time - 1 && p.time <= time + 1;
+            }
+        }
+        return matches == 1 && timed;
+    };
+    run(1700, Second);
+    Expect(once(1206000, 81, 0xe040), "28:20 delivers the note once at +120.6 ms");
+    run(133, Second);
+    Expect(once(551000, 20, 0xe46a), "02:13 delivers management once at +55.1 ms");
+    Expect(once(1718556, 121, 0x7160), "02:13 delivers dialogue once at +171.856 ms");
+    // The next recovered statement lies beyond the stop. It must not end video
+    // delivery before even the first compressed sample reaches the sink.
+    run(133, 150 * Millisecond);
+    Expect(once(551000, 20, 0xe46a), "150 ms segment retains the management group at +55.1 ms");
+    run(1700, 100 * Millisecond);
+    Expect(management(), "100 ms segment retains the initial management group");
+    run(1700, 1206000);
+    Expect(management() && std::none_of(packets.begin(), packets.end(),
+                                        [](const auto &p) { return Contains(p.data, Note); }),
+           "the note starting exactly at the 120.6 ms stop is excluded");
+    run(1526, Second, 2970222);
+    Expect(once(Second / 10, 151, 0xab04), "25:26.297 delivers the timed note once at +100 ms");
+    run(123, Second, 7959222);
+    Expect(once(Second / 10, 146, 0x56f1), "02:03.796 delivers dialogue once at +100 ms");
+
+    run(1524, 5 * Second);
     Expect(std::any_of(packets.begin(), packets.end(),
                        [](const auto &p) {
                            return p.time > 2 * Second && p.time < 3 * Second && p.data.size() == 151 &&
@@ -358,7 +582,7 @@ void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks)
 
     Check(control->Stop(), "Stop");
     toggle(false);
-    run(1590, 4);
+    run(1590, 4 * Second);
     Expect(packets.empty(), "disabled subtitles deliver no samples");
     // Start two seconds earlier so restarting the original segment cannot pass this test.
     // Enable reconnects the pin and restarts a running graph. Do not mask a lost position by seeking again.
@@ -386,7 +610,7 @@ void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks)
         wait(now);
         Expect(restored(Note, 74700), "26:28 restores 74.7 seconds after the switch");
     }
-    run(121, 5);
+    run(121, 5 * Second);
     Expect(std::any_of(packets.begin(), packets.end(),
                        [](const auto &p) {
                            return p.time > 2 * Second && p.time < 3 * Second && p.data.size() == 146 &&
@@ -396,7 +620,8 @@ void Play(IBaseFilter *source, IAMStreamSelect *select, Tracks tracks)
     Check(control->Stop(), "Stop");
 }
 
-void Test(IClassFactory *factory, const wchar_t *file, LAVSubtitleMode mode, const wchar_t *language = nullptr)
+void Test(IClassFactory *factory, const wchar_t *file, LAVSubtitleMode mode, bool expectArib,
+          const wchar_t *language = nullptr, Rejection rejection = Rejection::None)
 {
     printf("mode=%d preference=%ls\n", mode, language ? language : L"(none)");
     CComPtr<IBaseFilter> source;
@@ -415,10 +640,12 @@ void Test(IClassFactory *factory, const wchar_t *file, LAVSubtitleMode mode, con
         Check(settings->SetPreferredSubtitleLanguages(language), "SetPreferredSubtitleLanguages");
     Check(loader->Load(file, nullptr), "load recording");
     auto tracks = Inspect(select);
-    bool on = mode == LAVSubtitleMode_Default && (!language || !wcscmp(language, L"jpn"));
-    Expect(tracks.active == (on ? tracks.arib : tracks.off), on ? "ARIB selected" : "No subtitles selected");
-    if (mode == LAVSubtitleMode_Default && !language)
-        Play(source, select, tracks);
+    Expect(tracks.active == (expectArib ? tracks.arib : tracks.off),
+           expectArib ? "ARIB selected" : "No subtitles selected");
+    if (mode == LAVSubtitleMode_NoSubs)
+        Play(source, select, tracks, rejection, true);
+    else if (mode == LAVSubtitleMode_Default && (!language || rejection != Rejection::None))
+        Play(source, select, tracks, rejection);
 }
 } // namespace
 
@@ -444,10 +671,12 @@ int wmain(int argc, wchar_t **argv)
         Check(hr, "COM");
         auto factory = LoadSplitter(argv[1]);
         for (auto mode : {LAVSubtitleMode_NoSubs, LAVSubtitleMode_ForcedOnly, LAVSubtitleMode_Advanced})
-            Test(factory, argv[2], mode);
-        Test(factory, argv[2], LAVSubtitleMode_Default, L"eng");
-        Test(factory, argv[2], LAVSubtitleMode_Default, L"jpn");
-        Test(factory, argv[2], LAVSubtitleMode_Default);
+            Test(factory, argv[2], mode, false);
+        for (auto rejection : {Rejection::Query, Rejection::Connect})
+            Test(factory, argv[2], LAVSubtitleMode_Default, false, L"eng", rejection);
+        Test(factory, argv[2], LAVSubtitleMode_Default, true, L"jpn", Rejection::AribOnly);
+        Test(factory, argv[2], LAVSubtitleMode_Default, true, L"  , , ");
+        Test(factory, argv[2], LAVSubtitleMode_Default, true);
     }
     catch (HRESULT)
     {

@@ -11,6 +11,7 @@ struct PacketInfo
 {
     bool management = false, clear = false, text = false, drcs = false;
     bool groupB = false;
+    bool replayable = true; // Safe to reconstruct at a new PTS. Independent of normal packet delivery.
     unsigned languageTag = 0; // 1..8, including the first announced language of a management group
     char language[4] = {};
     int64_t durationMs = -1;
@@ -36,9 +37,15 @@ inline uint16_t Crc(const uint8_t *p, const uint8_t *end)
     return crc;
 }
 
+inline bool SimpleControl(uint8_t code)
+{
+    return code == 0 || (code >= 0x07 && code <= 0x0f) || code == 0x18 || code == 0x1e || code == 0x1f ||
+           (code >= 0x7f && code <= 0x8a) || code == 0x99 || code == 0x9a;
+}
+
 // Only a contiguous suffix of relative TIME commands followed by CS is safe to shorten.
 // Skip control parameters, including escape sequences and the default SS3 macros.
-inline bool Statement(const uint8_t *p, const uint8_t *end, PacketInfo &info, bool &sawTime)
+inline bool Statement(const uint8_t *p, const uint8_t *end, PacketInfo &info)
 {
     while (p < end)
     {
@@ -83,14 +90,22 @@ inline bool Statement(const uint8_t *p, const uint8_t *end, PacketInfo &info, bo
         case 0x98: // RPC
             skip = 1;
             break;
-        case 0x95: // Macro definitions could contain arbitrary controls.
-            return false;
+        case 0x95: // Do not scan a macro body as caption text.
+            info.replayable = false;
+            return p != end;
         case 0x9d: // TIME
         {
             int64_t ms = 0;
             for (;;)
             {
-                if (end - p < 2 || p[0] != 0x20 || p[1] < 0x40 || p[1] > 0x7f)
+                if (end - p < 2)
+                    return false;
+                if (p[0] != 0x20) // Non-relative timing cannot be moved to a new PTS.
+                {
+                    info.replayable = false;
+                    return true;
+                }
+                if (p[1] < 0x40 || p[1] > 0x7f)
                     return false;
                 ms += (p[1] & 0x3f) * 100;
                 p += 2;
@@ -98,14 +113,20 @@ inline bool Statement(const uint8_t *p, const uint8_t *end, PacketInfo &info, bo
                     break;
                 ++p;
             }
-            if (!sawTime && info.text && end - p == 1 && *p == 0x0c && ms > 0)
+            if (info.text && end - p == 1 && *p == 0x0c && ms > 0)
                 info.durationMs = ms;
-            sawTime = true;
+            else
+                info.replayable = false;
             break;
         }
         default:
             if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xfe))
                 info.text = true;
+            else if (!SimpleControl(code))
+            {
+                info.replayable = false; // Unknown control, possibly with parameters.
+                return true;
+            }
             break;
         }
         if (end - p < skip)
@@ -141,6 +162,7 @@ inline bool Parse(const uint8_t *data, size_t size, PacketInfo &info)
     const unsigned tmd = *p++ >> 6;
     if (tmd == 3)
         return false;
+    result.replayable = tmd == 0; // No additional real-time/offset clock to reconstruct.
     if (tmd == 2 || (!result.management && tmd == 1))
     {
         if (end - p < 5)
@@ -165,6 +187,8 @@ inline bool Parse(const uint8_t *data, size_t size, PacketInfo &info)
             if (!i)
             {
                 result.languageTag = tag + 1;
+                if (p[3] & 0x0c) // TCS: this scanner understands the 8-bit code only.
+                    result.replayable = false;
                 for (int n = 0; n < 3; ++n)
                 {
                     if (p[n] < 'a' || p[n] > 'z')
@@ -179,7 +203,6 @@ inline bool Parse(const uint8_t *data, size_t size, PacketInfo &info)
     if (end - p < 3 || detail::Read24(p) != size_t(end - p - 3))
         return false;
     p += 3;
-    bool sawTime = false;
     while (p < end)
     {
         if (end - p < 5 || p[0] != 0x1f)
@@ -189,13 +212,21 @@ inline bool Parse(const uint8_t *data, size_t size, PacketInfo &info)
         p += 5;
         if (bytes > size_t(end - p))
             return false;
-        result.durationMs = -1;
+        if (result.durationMs >= 0)
+            result.replayable = false; // Another unit follows the timed clear.
         if (type == 0x30 || type == 0x31)
             result.drcs = true;
-        else if (!result.management && type == 0x20 && !detail::Statement(p, p + bytes, result, sawTime))
-            return false;
+        else if (!result.management && type == 0x20)
+        {
+            if (!detail::Statement(p, p + bytes, result))
+                return false;
+        }
+        else
+            result.replayable = false; // Other units may replace or alter the visible screen.
         p += bytes;
     }
+    if (!result.replayable)
+        result.durationMs = -1;
     info = result;
     return true;
 }
@@ -204,7 +235,7 @@ inline bool Parse(const uint8_t *data, size_t size, PacketInfo &info)
 inline bool RetargetTime(uint8_t *data, size_t size, int64_t remainingMs)
 {
     PacketInfo info;
-    if (remainingMs <= 0 || !Parse(data, size, info) || remainingMs > info.durationMs)
+    if (remainingMs <= 0 || !Parse(data, size, info) || !info.replayable || remainingMs > info.durationMs)
         return false;
     int64_t ticks = (remainingMs + 99) / 100;
     int64_t original = info.durationMs / 100;

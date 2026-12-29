@@ -514,7 +514,7 @@ trynoformat:
     if (m_avFormat->pb && avio_size(m_avFormat->pb) < 0)
         av_opt_set_int(m_avFormat->pb, "reconnect_streamed", 1, AV_OPT_SEARCH_CHILDREN);
 
-    m_bLocalFile = (!byteContext || bFileSource) && pszFileName && !PathIsNetworkPathW(pszFileName);
+    m_bFileInput = !byteContext || bFileSource;
     CHECK_HR(hr = InitAVFormat(pszFileName, bForce));
 
     SAFE_CO_FREE(fileName);
@@ -1023,7 +1023,7 @@ done:
 void CLAVFDemuxer::CleanupAVFormat()
 {
     FlushARIB();
-    m_bLocalFile = false;
+    m_bFileInput = false;
     FlushMVCExtensionQueue();
     if (m_avFormat)
     {
@@ -1649,6 +1649,18 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
             return S_FALSE;
         }
 
+        // Drop only the subtitle packets already covered by the recovery pass.
+        // File offsets stay ordered even when the TS clock wraps or jumps back.
+        if (m_aribPrerollEndPos >= 0 && pkt.stream_index == m_dActiveStreams[subpic])
+        {
+            if (pkt.pos >= 0 && pkt.pos <= m_aribPrerollEndPos)
+            {
+                av_packet_unref(&pkt);
+                return S_FALSE;
+            }
+            m_aribPrerollEndPos = -1;
+        }
+
         if (m_DOVI.bBSFSplit && m_DOVI.bsf && pkt.stream_index == m_DOVI.nBLStreamId)
         {
             // copy the packet, as the BSF will take ownership of this ref
@@ -1841,19 +1853,6 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
         if (pkt.flags & AV_PKT_FLAG_CORRUPT)
             DbgLog((LOG_TRACE, 10, L"::GetNextPacket() - Signaling Discontinuinty because of corrupt package"));
 #endif
-
-        if (m_rtARIBPrerollEnd != Packet::INVALID_TIME && stream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION &&
-            pPacket->rtStart != Packet::INVALID_TIME)
-        {
-            // Do not deliver the old TIME sequence again from the video keyframe preroll.
-            if (pPacket->rtStart <= m_rtARIBPrerollEnd)
-            {
-                delete pPacket;
-                av_packet_unref(&pkt);
-                return S_FALSE;
-            }
-            m_rtARIBPrerollEnd = Packet::INVALID_TIME;
-        }
 
         if (pPacket->rtStart != AV_NOPTS_VALUE)
             m_rtCurrent = pPacket->rtStart;

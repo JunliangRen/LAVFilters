@@ -62,6 +62,14 @@ ARIB::PacketInfo Parse(const Bytes &packet, bool valid = true)
               info.durationMs == -1);
     return info;
 }
+
+void CannotReplay(Bytes packet)
+{
+    const Bytes original = packet;
+    auto info = Parse(packet);
+    CHECK(!info.replayable && info.durationMs == -1);
+    CHECK(!ARIB::RetargetTime(packet.data(), packet.size(), 100) && packet == original);
+}
 } // namespace
 
 int main()
@@ -70,10 +78,10 @@ int main()
     const Bytes management{0x80, 0xff, 0xf0, 0x80, 0, 0, 0, 10, 0x3f, 1, 0x1a, 'j', 'p', 'n', 0x80, 0, 0, 0, 0xe4, 0x6a};
     const Bytes clear{0x80, 0xff, 0xf0, 0x84, 0, 0, 0, 10, 0x3f, 0, 0, 6, 0x1f, 0x20, 0, 0, 1, 0x0c, 0xb2, 0x1c};
     auto info = Parse(management);
-    CHECK(info.management && info.groupB && info.languageTag == 1 && std::strcmp(info.language, "jpn") == 0);
+    CHECK(info.replayable && info.management && info.groupB && info.languageTag == 1 && std::strcmp(info.language, "jpn") == 0);
     CHECK(!info.clear && !info.text && !info.drcs && info.durationMs == -1);
     info = Parse(clear);
-    CHECK(!info.management && info.groupB && info.languageTag == 1 && info.clear && !info.text);
+    CHECK(info.replayable && !info.management && info.groupB && info.languageTag == 1 && info.clear && !info.text);
 
     Bytes drcs;
     Unit(drcs, {0x0c, 0x9d, 0x20, 0x76, 0x0c}, 0x30);
@@ -83,7 +91,12 @@ int main()
     packet.insert(packet.begin() + 3, {0x0c, 0x0c});
     info = Parse(packet);
     CHECK(info.management && !info.groupB && info.languageTag == 2 && std::strcmp(info.language, "eng") == 0);
-    CHECK(info.drcs && !info.text && !info.clear && info.durationMs == -1);
+    CHECK(!info.replayable && info.drcs && !info.text && !info.clear && info.durationMs == -1);
+    auto utf = management;
+    utf[14] |= 4; // TCS=1
+    Seal(utf);
+    info = Parse(utf);
+    CHECK(!info.replayable && info.management && std::strcmp(info.language, "jpn") == 0);
     info = Parse(Packet(8, drcs));
     CHECK(!info.management && info.languageTag == 8 && info.drcs && !info.text && !info.clear);
 
@@ -91,15 +104,15 @@ int main()
     Unit(controls, {0x9b, '7', ' ', 'S', 0x1b, 0x24, 0x28, 0x20, 0x40, 0x1d, 0x61, 0x1c, 0x9d, 0x0c, 0x90, 0x20,
                     0x44, 0x90, 0x51, 0x92, 0x20, 0x41, 0x16, 0x40, 0x98, 0x41});
     info = Parse(Packet(2, controls, {0x7f, 0, 0, 0, 0, 0}));
-    CHECK(info.languageTag == 2 && !info.text && !info.clear && info.durationMs == -1);
+    CHECK(!info.replayable && info.languageTag == 2 && !info.text && !info.clear && info.durationMs == -1);
     Unit(controls, {0x0c});
     Unit(controls, {0x41, 0x42, 0xa2});
     info = Parse(Packet(1, controls));
-    CHECK(info.text && info.clear && info.durationMs == -1);
+    CHECK(info.replayable && info.text && info.clear && info.durationMs == -1);
     Unit(controls, {0x9d, 0x20, 0x76, 0x0c});
     packet = Packet(1, controls);
     info = Parse(packet);
-    CHECK(info.text && info.clear && info.durationMs == 5400);
+    CHECK(info.replayable && info.text && info.clear && info.durationMs == 5400);
     const Bytes original = packet;
     CHECK(!ARIB::RetargetTime(packet.data(), packet.size(), 0));
     CHECK(!ARIB::RetargetTime(packet.data(), packet.size(), 5401));
@@ -126,15 +139,29 @@ int main()
                 CHECK(i >= packet.size() - time.size() && (packet.size() - 4 - i) % 3 == 0);
     }
 
+    // Unsupported timing must not be mistaken for an indefinitely visible cue.
     for (const Bytes &statement : {Bytes{0x41, 0x9d, 0x20, 0x47}, Bytes{0x41, 0x9d, 0x20, 0x47, 0x0c, 0xa2},
-                                   Bytes{0x9d, 0x20, 0x47, 0x41, 0x9d, 0x20, 0x44, 0x0c}})
+                                   Bytes{0x9d, 0x20, 0x47, 0x41, 0x9d, 0x20, 0x44, 0x0c},
+                                   Bytes{0x41, 0x9d, 0x20, 0x40, 0x0c}, Bytes{0x41, 0x9d, 0x28, 0x45},
+                                   Bytes{0x95, 0x40, 0x9d, 0x20, 0x45, 0x0c}, Bytes{0x8f, 0x41}})
     {
         body.clear();
         Unit(body, statement);
-        auto other = Packet(1, body);
-        CHECK(Parse(other).durationMs == -1);
-        CHECK(!ARIB::RetargetTime(other.data(), other.size(), 100));
+        CannotReplay(Packet(1, body));
     }
+    body.clear();
+    Unit(body, {0x0c, 0xa2, 0x9d, 0x20, 0x45, 0x0c});
+    CHECK(Parse(Packet(1, body)).durationMs == 500);
+    CannotReplay(Packet(1, body, {0x7f, 0, 0, 0, 0, 0})); // STM
+    Unit(body, {0x41}, 0x30);
+    CannotReplay(Packet(1, body)); // Trailing DRCS data
+    body.clear();
+    Unit(body, {0x0c, 0xa2, 0x9d, 0x20, 0x45});
+    Unit(body, {0x9d, 0x20, 0x44, 0x0c});
+    CannotReplay(Packet(1, body)); // TIME split over units
+    body.clear();
+    Unit(body, {0xa2}, 0x35); // Bitmap data is opaque to the text scanner.
+    CannotReplay(Packet(1, body));
 
     CHECK(!ARIB::Parse(nullptr, 100, info));
     for (size_t n = 0; n < packet.size(); ++n)

@@ -232,9 +232,9 @@ class CLAVFDemuxer
     BOOL m_bVC1SeenTimestamp = FALSE;
     BOOL m_bPGSNoParsing = FALSE;
 
-    bool m_bLocalFile = false;
+    bool m_bFileInput = false;
     std::deque<std::unique_ptr<Packet>> m_aribPreroll;
-    REFERENCE_TIME m_rtARIBPrerollEnd = Packet::INVALID_TIME;
+    int64_t m_aribPrerollEndPos = -1;
 
     BOOL m_bH264MVCCombine = FALSE;
     int m_nH264MVCBaseStream = -1;
