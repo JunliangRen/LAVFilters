@@ -1745,6 +1745,7 @@ HRESULT CLAVVideo::Receive(IMediaSample *pIn)
         return m_pOutput->Deliver(pIn);
     }
 
+    m_hrDeliver = S_OK;
     AM_MEDIA_TYPE *pmt = nullptr;
     if (SUCCEEDED(pIn->GetMediaType(&pmt)) && pmt)
     {
@@ -1754,6 +1755,12 @@ HRESULT CLAVVideo::Receive(IMediaSample *pIn)
         {
             DbgLog((LOG_TRACE, 10, L"::Receive(): Input sample contained media type, dynamic format change..."));
             m_Decoder.EndOfStream();
+            hr = Filter(GetFlushFrame());
+            if (FAILED(m_hrDeliver))
+                return m_hrDeliver;
+            if (FAILED(hr))
+                return hr;
+
             hr = m_pInput->SetMediaType(&mt);
             if (FAILED(hr))
             {
@@ -1762,8 +1769,6 @@ HRESULT CLAVVideo::Receive(IMediaSample *pIn)
             }
         }
     }
-
-    m_hrDeliver = S_OK;
 
     // Skip over empty packets
     if (pIn->GetActualDataLength() == 0)
@@ -1975,8 +1980,8 @@ STDMETHODIMP CLAVVideo::Deliver(LAVFrame *pFrame)
         pFrame->flags & LAV_FRAME_FLAG_REDRAW)
     {
         // Software deinterlacers retain pictures for their next-frame reference.
-        // Drain before bypassing them, including live changes to hardware output.
-        if (m_pFilterGraph)
+        // Redraws repeat an old frame without ending the current filtering sequence.
+        if (m_pFilterGraph && !(pFrame->flags & LAV_FRAME_FLAG_REDRAW))
         {
             HRESULT hr = Filter(GetFlushFrame());
             if (FAILED(hr))

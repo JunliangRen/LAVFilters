@@ -45,7 +45,9 @@ void CLAVVideo::ResetFilterGraph()
     m_pFilterBufferSink = nullptr;
     m_filterPixFmt = LAVPixFmt_None;
     m_filterWidth = m_filterHeight = 0;
-    m_filterFramePerField = FALSE;
+    m_filterBpp = 0;
+    m_filterDeintMode = SWDeintMode_None;
+    m_filterDeintOutput = DeintOutput_FramePerField;
     memset(&m_FilterPrevFrame, 0, sizeof(m_FilterPrevFrame));
 }
 
@@ -53,20 +55,24 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 {
     int ret = 0;
     BOOL bFlush = pFrame->flags & LAV_FRAME_FLAG_FLUSH;
+    const auto deintMode = (LAVSWDeintModes)m_settings.SWDeintMode;
+    const auto deintOutput = (LAVDeintOutput)m_settings.SWDeintOutput;
+
     // A queued graph belongs to its saved input and cadence, even when the
     // decoder or current settings now bypass software processing.
     if ((bFlush && m_pFilterGraph) ||
         (!bFlush && m_Decoder.IsInterlaced(FALSE) && m_settings.DeintMode != DeintMode_Disable &&
-         m_settings.SWDeintMode != SWDeintMode_None &&
+         deintMode != SWDeintMode_None &&
          (pFrame->format == LAVPixFmt_YUV420 || pFrame->format == LAVPixFmt_YUV422 ||
           pFrame->format == LAVPixFmt_NV12 || pFrame->format == LAVPixFmt_YUV422bX)))
     {
         AVPixelFormat ff_pixfmt = bFlush ? AV_PIX_FMT_NONE : getFFPixelFormatFromLAV(pFrame->format, pFrame->bpp);
 
-        if (!bFlush && (!m_pFilterGraph || pFrame->format != m_filterPixFmt || pFrame->width != m_filterWidth ||
-                        pFrame->height != m_filterHeight))
+        if (!bFlush && (!m_pFilterGraph || pFrame->format != m_filterPixFmt || pFrame->bpp != m_filterBpp ||
+                        pFrame->width != m_filterWidth || pFrame->height != m_filterHeight ||
+                        deintMode != m_filterDeintMode || deintOutput != m_filterDeintOutput))
         {
-            DbgLog((LOG_TRACE, 10, L":Filter()(init) Initializing software deinterlacing filter..."));
+            // Deliver delayed frames with the old configuration before reconfiguring the graph.
             if (m_pFilterGraph)
             {
                 HRESULT hr = Filter(GetFlushFrame());
@@ -77,9 +83,13 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
                 }
             }
 
+            DbgLog((LOG_TRACE, 10, L":Filter()(init) Initializing software deinterlacing filter..."));
             m_filterPixFmt = pFrame->format;
+            m_filterBpp = pFrame->bpp;
             m_filterWidth = pFrame->width;
             m_filterHeight = pFrame->height;
+            m_filterDeintMode = deintMode;
+            m_filterDeintOutput = deintOutput;
 
             char args[512];
 
@@ -132,18 +142,18 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             inputs->pad_idx = 0;
             inputs->next = nullptr;
 
-            if (m_settings.SWDeintMode == SWDeintMode_YADIF)
+            if (m_filterDeintMode == SWDeintMode_YADIF)
                 _snprintf_s(args, sizeof(args), "yadif=mode=%s:parity=auto:deint=interlaced",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
-            else if (m_settings.SWDeintMode == SWDeintMode_W3FDIF_Simple)
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
+            else if (m_filterDeintMode == SWDeintMode_W3FDIF_Simple)
                 _snprintf_s(args, sizeof(args), "w3fdif=filter=simple:deint=interlaced:mode=%s:parity=auto",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
-            else if (m_settings.SWDeintMode == SWDeintMode_W3FDIF_Complex)
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
+            else if (m_filterDeintMode == SWDeintMode_W3FDIF_Complex)
                 _snprintf_s(args, sizeof(args), "w3fdif=filter=complex:deint=interlaced:mode=%s:parity=auto",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
-            else if (m_settings.SWDeintMode == SWDeintMode_BWDIF)
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
+            else if (m_filterDeintMode == SWDeintMode_BWDIF)
                 _snprintf_s(args, sizeof(args), "bwdif=mode=%s:parity=auto:deint=interlaced",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
             else
                 ASSERT(0);
 
@@ -161,7 +171,6 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
                 goto deliver;
             }
 
-            m_filterFramePerField = m_settings.SWDeintOutput == DeintOutput_FramePerField;
             DbgLog((LOG_TRACE, 10, L":Filter()(init) avfilter Initialization complete"));
         }
 
@@ -239,6 +248,7 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 
         if ((ret = av_buffersrc_write_frame(m_pFilterBufferSrc, in_frame)) < 0)
         {
+            DbgLog((LOG_TRACE, 10, L"::Filter(): Sending the frame to the filter failed with code %d", ret));
             av_frame_free(&in_frame);
             if (bFlush || !refcountedFrame)
                 ReleaseFrame(&pFrame);
@@ -246,10 +256,11 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             return E_FAIL;
         }
 
-        BOOL bFramePerField = m_filterFramePerField;
+        const BOOL bFramePerField = (m_filterDeintOutput == DeintOutput_FramePerField);
 
         AVFrame *out_frame = av_frame_alloc();
         HRESULT hrDeliver = S_OK;
+        REFERENCE_TIME previousPts = AV_NOPTS_VALUE;
         while (SUCCEEDED(hrDeliver) && ((ret = av_buffersink_get_frame(m_pFilterBufferSink, out_frame)) >= 0))
         {
             LAVFrame *outFrame = nullptr;
@@ -277,6 +288,12 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 
             REFERENCE_TIME pts = av_rescale(out_frame->pts, m_pFilterBufferSink->inputs[0]->time_base.num * 10000000LL,
                                             m_pFilterBufferSink->inputs[0]->time_base.den);
+            // When draining a single picture, the deinterlacer has no next PTS
+            // to interpolate from and can return both fields at the input PTS.
+            if (bFlush && bFramePerField && rtDuration > 0 && pts == properties->rtStart && pts == previousPts)
+                pts += rtDuration;
+            previousPts = pts;
+
             outFrame->rtStart = pts;
             outFrame->rtStop = pts + rtDuration;
 
