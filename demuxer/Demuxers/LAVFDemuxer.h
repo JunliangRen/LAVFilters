@@ -21,6 +21,7 @@
 
 #include <Qnetwork.h>
 #include <set>
+#include <memory>
 #include <algorithm>
 #include <sstream>
 
@@ -177,6 +178,8 @@ class CLAVFDemuxer
     void UpdateParserFlags(AVStream *st);
 
     void FlushOnSeek();
+    void ProbeARIB(AVStream *stream, REFERENCE_TIME target);
+    void FlushARIB();
     HRESULT SeekAVS2(REFERENCE_TIME rTime, int streamId);
     HRESULT SeekAVS2Byte(int64_t position);
 
@@ -228,6 +231,10 @@ class CLAVFDemuxer
     BOOL m_bVC1Correction = FALSE;
     BOOL m_bVC1SeenTimestamp = FALSE;
     BOOL m_bPGSNoParsing = FALSE;
+
+    bool m_bFileInput = false;
+    std::deque<std::unique_ptr<Packet>> m_aribPreroll;
+    int64_t m_aribPrerollEndPos = -1;
 
     BOOL m_bH264MVCCombine = FALSE;
     int m_nH264MVCBaseStream = -1;

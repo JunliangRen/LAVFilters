@@ -905,6 +905,14 @@ HRESULT CLAVSplitter::DeliverPacket(Packet *pPacket)
 
     if (pPacket->rtStart != Packet::INVALID_TIME)
     {
+        // ARIB packets can precede the corresponding video in TS file order.
+        // An out-of-range caption must not end the A/V segment early.
+        if (m_bStopValid && m_rtStop && pPacket->rtStart >= m_rtStop && pPin->IsSubtitlePin() &&
+            pPin->GetActiveMediaType().subtype == MEDIASUBTYPE_ARIB_CAPTION)
+        {
+            delete pPacket;
+            return S_FALSE;
+        }
         m_rtCurrent = pPacket->rtStop;
 
         // AVS reference pictures can have PTS beyond the stop while B
@@ -984,8 +992,12 @@ HRESULT CLAVSplitter::DeliverPacket(Packet *pPacket)
                             m_rtOffset, pPacket->StreamId, pPin->m_rtPrev, rt));
                 }
             }
-            pPacket->rtStart += m_rtOffset;
-            pPacket->rtStop += m_rtOffset;
+            // Subtitle preroll can arrive before the first A/V packet establishes the TS offset.
+            if (m_rtOffset != AV_NOPTS_VALUE)
+            {
+                pPacket->rtStart += m_rtOffset;
+                pPacket->rtStop += m_rtOffset;
+            }
 
             pPin->m_rtPrev = pPacket->rtStart;
         }
@@ -996,7 +1008,7 @@ HRESULT CLAVSplitter::DeliverPacket(Packet *pPacket)
         if (pPacket->rtDTS != Packet::INVALID_TIME)
         {
             REFERENCE_TIME rtOffset =
-                (m_pDemuxer->GetContainerFlags() & LAVFMT_TS_DISCONT) ? m_rtOffset : 0;
+                (m_pDemuxer->GetContainerFlags() & LAVFMT_TS_DISCONT) && m_rtOffset != AV_NOPTS_VALUE ? m_rtOffset : 0;
             pPacket->rtDecodeTime = (REFERENCE_TIME)((pPacket->rtDTS - m_rtStart + rtOffset) / m_dRate);
         }
     }
@@ -1382,17 +1394,23 @@ STDMETHODIMP CLAVSplitter::ReselectSubs(int streamId)
     return E_FAIL;
 }
 
-static int QueryAcceptMediaTypes(IPin *pPin, std::deque<CMediaType> pmts)
+static int QueryAcceptMediaTypes(IPin *pPin, const std::deque<CMediaType> &pmts, bool tryUnspecified = false)
 {
+    if (!pPin)
+        return -1;
+    int fallback = -1;
     for (unsigned int i = 0; i < pmts.size(); i++)
     {
-        if (S_OK == pPin->QueryAccept(&pmts[i]))
+        const HRESULT hr = pPin->QueryAccept(&pmts[i]);
+        if (tryUnspecified && hr == E_NOTIMPL && fallback < 0)
+            fallback = i;
+        if (hr == S_OK)
         {
             DbgLog((LOG_TRACE, 20, L"QueryAcceptMediaTypes() - IPin:QueryAccept succeeded on index %d", i));
             return i;
         }
     }
-    return -1;
+    return fallback;
 }
 
 STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst, std::deque<CMediaType> pmts)
@@ -1407,37 +1425,90 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
         return S_OK;
 
     CLAVOutputPin *pPin = GetOutputPin(TrackNumSrc);
+    CheckPointer(pPin, VFW_E_NOT_FOUND);
+    if (pmts.empty())
+        return VFW_E_TYPE_NOT_ACCEPTED;
 
     DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - Switching %s Stream %d to %d",
             CBaseDemuxer::CStreamList::ToStringW(pPin->GetPinType()), TrackNumSrc, TrackNumDst));
     // Output Pin was found
     // Stop the Graph, remove the old filter, render the graph again, start it up again
     // This only works on pins that were connected before, or the filter graph could .. well, break
-    if (pPin && pPin->IsConnected())
+    if (pPin->IsConnected())
     {
         bool reselectSubsAtEnd = false;
 
         HRESULT hr = S_OK;
 
         IMediaControl *pControl = nullptr;
-        hr = m_pGraph->QueryInterface(IID_IMediaControl, (void **)&pControl);
+        if (FAILED(hr = m_pGraph->QueryInterface(IID_IMediaControl, (void **)&pControl)))
+            return hr;
 
-        FILTER_STATE oldState;
+        FILTER_STATE oldState = State_Stopped;
         // Get the graph state
         // If the graph is in transition, we'll get the next state, not the previous
         hr = pControl->GetState(10, (OAFilterState *)&oldState);
         DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - IMediaControl::GetState returned %d (hr %x)", oldState, hr));
 
+        if (FAILED(hr))
+        {
+            pControl->Release();
+            return hr;
+        }
+
+        // The demux cursor can be several seconds ahead of the renderer. Restart an ARIB
+        // switch at the graph clock so the new pin gets the caption currently on screen.
+        REFERENCE_TIME rtResume = Packet::INVALID_TIME;
+        // The negotiated type can still be the old one when the player asked for
+        // the new type on the first sample and that sample hasn't arrived yet.
+        CMediaType advertised;
+        const bool sourceARIB = pPin->IsSubtitlePin() && pPin->GetMediaType(0, &advertised) == S_OK &&
+                                advertised.subtype == MEDIASUBTYPE_ARIB_CAPTION;
+        const bool aribSwitch = sourceARIB || (pPin->IsSubtitlePin() &&
+            (pmts.front().subtype == MEDIASUBTYPE_ARIB_CAPTION ||
+             pPin->GetActiveMediaType().subtype == MEDIASUBTYPE_ARIB_CAPTION));
+        if (oldState != State_Stopped && aribSwitch)
+        {
+            IMediaSeeking *seeking = nullptr;
+            if (SUCCEEDED(m_pGraph->QueryInterface(&seeking)))
+            {
+                REFERENCE_TIME position;
+                if (seeking->IsUsingTimeFormat(&TIME_FORMAT_MEDIA_TIME) == S_OK &&
+                    seeking->GetCurrentPosition(&position) == S_OK && position >= 0 &&
+                    position < m_pDemuxer->GetDuration())
+                    rtResume = position;
+                seeking->Release();
+            }
+        }
+
         // Stop the filter graph
         hr = pControl->Stop();
         DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - IMediaControl::Stop (hr %x)", hr));
 
+        if (FAILED(hr))
+        {
+            pControl->Release();
+            return hr;
+        }
+
         Lock();
+
+        // Preserve the endpoint and negotiated type until the switch succeeds.
+        PIN_INFO pInfo = {};
+        IPin *previousPeer = nullptr;
+        CMediaType previousType;
+        if (aribSwitch)
+        {
+            pPin->ConnectedTo(&previousPeer);
+            if (!previousPeer || FAILED(previousPeer->ConnectionMediaType(&previousType)))
+                previousType = pPin->GetActiveMediaType();
+        }
 
         // Update Output Pin
         pPin->SetStreamId(TrackNumDst);
         m_pDemuxer->SetActiveStream(pPin->GetPinType(), TrackNumDst);
-        pPin->SetNewMediaTypes(pmts);
+        auto previousTypes = pPin->SetNewMediaTypes(pmts);
+        bool sendOnSample = false;
 
         // IGraphRebuildDelegate support
         // Query our Site for the appropriate interface, and if its present, delegate graph building there
@@ -1451,10 +1522,16 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
                 if (mtIdx == -1)
                 {
                     DbgLog((LOG_ERROR, 10, L"::RenameOutputPin(): No matching media type after rebuild delegation"));
+                    if (aribSwitch)
+                    {
+                        SafeRelease(&pDelegate);
+                        hr = TrackNumDst == NO_SUBTITLE_PID && pPin->IsConnected() ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+                        goto resumegraph;
+                    }
                     mtIdx = 0;
                 }
-                CMediaType *mt = new CMediaType(pmts[mtIdx]);
-                pPin->SendMediaType(mt);
+                pPin->SendMediaType(new CMediaType(pmts[mtIdx]));
+                sendOnSample = true;
             }
             SafeRelease(&pDelegate);
 
@@ -1465,10 +1542,40 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
             DbgLog((LOG_TRACE, 10, L"::RenameOutputPin(): IGraphRebuildDelegate::RebuildPin failed"));
         }
 
+        if (!pPin->IsConnected())
+        {
+            hr = VFW_E_NOT_CONNECTED;
+            goto resumegraph;
+        }
+
+        if (aribSwitch)
+        {
+            // ReconnectEx may report success even after ReceiveConnection failed.
+            // Negotiate synchronously while stopped so IAMStreamSelect can report
+            // the failure and restore the previous connection before restarting.
+            IPin *peer = pPin->GetConnected();
+            const int index = QueryAcceptMediaTypes(peer, pmts, true);
+            if (index < 0)
+            {
+                // "Off" never sends a sample. An ARIB-only sink needs no UTF8 connection.
+                hr = TrackNumDst == NO_SUBTITLE_PID ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+                goto resumegraph;
+            }
+            peer->AddRef();
+            hr = m_pGraph->Disconnect(pPin);
+            if (SUCCEEDED(hr))
+                hr = m_pGraph->Disconnect(peer);
+            if (SUCCEEDED(hr))
+                hr = m_pGraph->ConnectDirect(pPin, peer, &pmts[index]);
+            peer->Release();
+            if (SUCCEEDED(hr) && !pPin->IsConnected())
+                hr = VFW_E_NOT_CONNECTED;
+            goto resumegraph;
+        }
+
         // Audio Filters get their connected filter removed
         // This way we make sure we reconnect to the proper filter
         // Other filters just disconnect and try to reconnect later on
-        PIN_INFO pInfo;
         hr = pPin->GetConnected()->QueryPinInfo(&pInfo);
         if (FAILED(hr))
         {
@@ -1527,12 +1634,45 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
             pPin->SendMediaType(mt);
             DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - Sending new Media Type"));
         }
-        if (SUCCEEDED(hr) && pInfo.pFilter)
-        {
-            pInfo.pFilter->Release();
-        }
+        SafeRelease(&pInfo.pFilter);
 
     resumegraph:
+        if (aribSwitch && FAILED(hr))
+        {
+            if (!pPin->IsConnected() && previousPeer)
+            {
+                // A pending sample type can differ from the actual connection.
+                pPin->SetNewMediaTypes({previousType});
+                m_pGraph->Disconnect(previousPeer);
+                const HRESULT restore = m_pGraph->ConnectDirect(pPin, previousPeer, &previousType);
+                if (FAILED(restore))
+                    hr = restore;
+                else if (TrackNumDst == NO_SUBTITLE_PID)
+                    hr = S_OK;
+                else if (sourceARIB && previousType != advertised)
+                {
+                    // Some sinks keep reporting the connection's original format
+                    // after accepting a dynamic ARIB type on a previous sample.
+                    pPin->SendMediaType(new CMediaType(advertised));
+                }
+            }
+            if (FAILED(hr))
+            {
+                pPin->SetStreamId(TrackNumSrc);
+                m_pDemuxer->SetActiveStream(pPin->GetPinType(), TrackNumSrc);
+                pPin->SetNewMediaTypes(std::move(previousTypes));
+            }
+        }
+        if (aribSwitch && SUCCEEDED(hr) && !sendOnSample)
+            pPin->SendMediaType(nullptr); // Discard any undelivered type from the old track.
+        const HRESULT switchResult = hr;
+        SafeRelease(&previousPeer);
+        if (rtResume != Packet::INVALID_TIME)
+        {
+            m_rtNewStart = m_rtCurrent = rtResume;
+            m_rtLastStart = m_rtLastStop = Packet::INVALID_TIME;
+            m_LastSeekers.clear();
+        }
         Unlock();
 
         // Re-start the graph
@@ -1553,21 +1693,16 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
             ReselectSubs(TrackNumDst);
         }
 
-        return hr;
-    }
-    else if (pPin)
-    {
-        CAutoLock lock(this);
-        // In normal operations, this won't make much sense
-        // However, in graphstudio it is now possible to change the stream before connecting
-        pPin->SetStreamId(TrackNumDst);
-        m_pDemuxer->SetActiveStream(pPin->GetPinType(), TrackNumDst);
-        pPin->SetNewMediaTypes(pmts);
-
-        return S_OK;
+        return aribSwitch && FAILED(switchResult) ? switchResult : hr;
     }
 
-    return E_FAIL;
+    // GraphStudio can select a stream before connecting the pin.
+    CAutoLock lock(this);
+    pPin->SetStreamId(TrackNumDst);
+    m_pDemuxer->SetActiveStream(pPin->GetPinType(), TrackNumDst);
+    pPin->SetNewMediaTypes(std::move(pmts));
+    pPin->SendMediaType(nullptr);
+    return S_OK;
 }
 
 // IAMStreamSelect
@@ -1786,6 +1921,7 @@ std::list<CSubtitleSelector> CLAVSplitter::GetSubtitleSelectors()
 
     std::string separators = ",; ";
     std::list<std::string> tokenList;
+    bool bNoLanguage = false;
 
     if (m_settings.subtitleMode == LAVSubtitleMode_NoSubs)
     {
@@ -1804,7 +1940,6 @@ std::list<CSubtitleSelector> CLAVSplitter::GetSubtitleSelectors()
         SAFE_CO_FREE(buffer);
 
         // If no languages have been set, prefer the forced/default streams as specified by the audio languages
-        bool bNoLanguage = false;
         if (langList.empty())
         {
             langList = GetPreferredAudioLanguageList();
@@ -1843,9 +1978,6 @@ std::list<CSubtitleSelector> CLAVSplitter::GetSubtitleSelectors()
         split(std::string(buffer), separators, tokenList);
         SAFE_CO_FREE(buffer);
     }
-
-    // Add the "off" termination element
-    tokenList.push_back("*:off");
 
     std::regex advRegex("(?:(\\*|[[:alpha:]]+):)?" // audio language
                         "(\\*|[[:alpha:]]+)"       // subtitle language
@@ -1929,6 +2061,12 @@ std::list<CSubtitleSelector> CLAVSplitter::GetSubtitleSelectors()
         }
     }
 
+    // Broadcast captions normally have no default disposition. Keep explicit preferences and
+    // forced/default tracks ahead of this fallback, and leave all other modes unchanged.
+    if (m_settings.subtitleMode == LAVSubtitleMode_Default && bNoLanguage)
+        selectorList.push_back({"*", "*", "", SUBTITLE_FLAG_ARIB, 0});
+
+    selectorList.push_back({"*", "off", "", 0, 0});
     return selectorList;
 }
 
