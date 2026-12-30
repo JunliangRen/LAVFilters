@@ -260,6 +260,7 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 
         AVFrame *out_frame = av_frame_alloc();
         HRESULT hrDeliver = S_OK;
+        REFERENCE_TIME previousPts = AV_NOPTS_VALUE;
         while (SUCCEEDED(hrDeliver) && ((ret = av_buffersink_get_frame(m_pFilterBufferSink, out_frame)) >= 0))
         {
             LAVFrame *outFrame = nullptr;
@@ -287,6 +288,12 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 
             REFERENCE_TIME pts = av_rescale(out_frame->pts, m_pFilterBufferSink->inputs[0]->time_base.num * 10000000LL,
                                             m_pFilterBufferSink->inputs[0]->time_base.den);
+            // When draining a single picture, the deinterlacer has no next PTS
+            // to interpolate from and can return both fields at the input PTS.
+            if (bFlush && bFramePerField && rtDuration > 0 && pts == properties->rtStart && pts == previousPts)
+                pts += rtDuration;
+            previousPts = pts;
+
             outFrame->rtStart = pts;
             outFrame->rtStop = pts + rtDuration;
 
