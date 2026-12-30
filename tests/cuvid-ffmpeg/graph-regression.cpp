@@ -385,7 +385,7 @@ int wmain(int argc, wchar_t **argv)
 {
     if (argc < 10 || argc > 14) {
         std::fprintf(stderr, "graph-regression.exe PACKAGE FIXTURE BITS THREADS OUTPUT.json FORMAT BACKEND DEINT EXPECTED_DECODER [DEVICE_INDEX] [TIMEOUT_MS] [PACKET_DIRECTORY] [LIVE_SCENARIO]\n"
-            "FORMAT: NV12|YV12|P010|P016|P210|Y416; BACKEND: 0=software,1=old CUVID,6=FFmpeg CUVID; DEINT: disable|weave|aggressive-weave|adaptive-single|adaptive-double|adaptive-force|adaptive-force-double|adaptive-tff|adaptive-bff|force-yadif|force-bwdif|force-yadif-single|force-bwdif-single\n");
+            "FORMAT: NV12|YV12|P010|P016|P210|Y416; BACKEND: 0=software,1=old CUVID,6=FFmpeg CUVID; DEINT: disable|weave|aggressive-weave|adaptive-single|adaptive-double|adaptive-force|adaptive-force-double|adaptive-tff|adaptive-bff|auto-yadif|force-yadif|force-bwdif|force-yadif-single|force-bwdif-single\n");
         return 2;
     }
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -404,7 +404,8 @@ int wmain(int argc, wchar_t **argv)
         const bool liveSoftware = liveScenario == L"yadif" || liveScenario == L"bwdif";
         const bool swToHW = liveScenario == L"sw-to-hw" || liveScenario == L"sw-hw-sw";
         const bool recordPackets = argc >= 13 && std::wstring(argv[12]) != L"-";
-        const bool softwareDeint = mode == L"force-yadif" || mode == L"force-bwdif" || mode == L"force-yadif-single" || mode == L"force-bwdif-single";
+        const bool autoYadif = mode == L"auto-yadif";
+        const bool softwareDeint = autoYadif || mode == L"force-yadif" || mode == L"force-bwdif" || mode == L"force-yadif-single" || mode == L"force-bwdif-single";
         const bool singleSoftware = mode == L"force-yadif-single" || mode == L"force-bwdif-single";
         if (live && ((swToHW ? !softwareDeint : mode != (liveSoftware ? L"adaptive-force-double" : L"adaptive-double")) || _wtoi(argv[7]) != 6 ||
             (!swToHW && !liveSoftware && liveScenario != L"force" && liveScenario != L"tff" && liveScenario != L"bff" && liveScenario != L"cycle")))
@@ -416,7 +417,7 @@ int wmain(int argc, wchar_t **argv)
         if (backend != 0 && backend != 1 && backend != 6) Check(E_INVALIDARG, "backend");
         const auto hwAccel = static_cast<LAVHWAccel>(backend);
         const DWORD requestedDevice = argc >= 11 ? static_cast<DWORD>(std::wcstol(argv[10], nullptr, 10)) : LAVHWACCEL_DEVICE_DEFAULT;
-        const bool force = mode == L"adaptive-force" || mode == L"adaptive-force-double" || softwareDeint;
+        const bool force = mode == L"adaptive-force" || mode == L"adaptive-force-double" || (softwareDeint && !autoYadif);
         const bool aggressive = mode == L"aggressive-weave" || mode == L"adaptive-aggressive-double";
         const bool adaptive = mode == L"adaptive-single" || mode == L"adaptive-double" || mode == L"adaptive-aggressive-double" || (force && !softwareDeint) || mode == L"adaptive-tff" || mode == L"adaptive-bff";
         if (!adaptive && !softwareDeint && mode != L"disable" && mode != L"weave" && mode != L"aggressive-weave") Check(E_INVALIDARG, "deinterlace mode");
@@ -463,7 +464,7 @@ int wmain(int argc, wchar_t **argv)
         Check(settings->SetDeintFieldOrder(mode == L"adaptive-tff" ? DeintFieldOrder_TopFieldFirst : mode == L"adaptive-bff" ? DeintFieldOrder_BottomFieldFirst : DeintFieldOrder_Auto), "deinterlacing field order");
         Check(settings->SetHWAccelDeintMode(adaptive ? HWDeintMode_Hardware : HWDeintMode_Weave), "GPU deinterlacing");
         Check(settings->SetHWAccelDeintOutput(mode == L"adaptive-double" || mode == L"adaptive-force-double" || mode == L"adaptive-aggressive-double" || (softwareDeint && !singleSoftware) ? DeintOutput_FramePerField : DeintOutput_FramePer2Field), "GPU field output");
-        Check(settings->SetSWDeintMode((mode == L"force-yadif" || mode == L"force-yadif-single") ? SWDeintMode_YADIF : (mode == L"force-bwdif" || mode == L"force-bwdif-single") ? SWDeintMode_BWDIF : SWDeintMode_None), "software deinterlacing");
+        Check(settings->SetSWDeintMode((autoYadif || mode == L"force-yadif" || mode == L"force-yadif-single") ? SWDeintMode_YADIF : (mode == L"force-bwdif" || mode == L"force-bwdif-single") ? SWDeintMode_BWDIF : SWDeintMode_None), "software deinterlacing");
         Check(settings->SetSWDeintOutput(singleSoftware ? DeintOutput_FramePer2Field : DeintOutput_FramePerField), "software field output");
         for (int i = 0; i < LAVOutPixFmt_NB; ++i)
             Check(settings->SetPixelFormat(static_cast<LAVOutPixFmts>(i), i == (chroma444 ? LAVOutPixFmt_Y416 : chroma422 ? LAVOutPixFmt_P210 : bits == 12 ? LAVOutPixFmt_P016 : high ? LAVOutPixFmt_P010 : nv12 ? LAVOutPixFmt_NV12 : LAVOutPixFmt_YV12)), "output format");

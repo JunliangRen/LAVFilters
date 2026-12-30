@@ -265,10 +265,11 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
     HRESULT CheckDirectMode();
     HRESULT DeDirectFrame(LAVFrame *pFrame, bool bDisableDirectMode = true);
 
-    HRESULT Filter(LAVFrame *pFrame);
+    HRESULT Filter(LAVFrame *pFrame, bool estimatedStop = false);
     void ResetFilterGraph();
     HRESULT DeliverToRenderer(LAVFrame *pFrame);
 
+    HRESULT DrainDecoder();
     HRESULT PerformFlush();
     HRESULT ReleaseLastSequenceFrame();
 
@@ -297,6 +298,7 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
     BOOL m_bForceInputAR = FALSE;
     BOOL m_bSendMediaType = FALSE;
     BOOL m_bFlushing = FALSE;
+    bool m_decoderFlushed = false;
     BOOL m_bForceFormatNegotiation = FALSE;
 
     HRESULT m_hrDeliver = S_OK;
@@ -322,7 +324,17 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
     int m_filterHeight = 0;
     LAVSWDeintModes m_filterDeintMode = SWDeintMode_None;
     LAVDeintOutput m_filterDeintOutput = DeintOutput_FramePerField;
-    LAVFrame m_FilterPrevFrame;
+    // All supported software deinterlacers delay one input picture.
+    struct FilterPicture
+    {
+        REFERENCE_TIME start = AV_NOPTS_VALUE;
+        REFERENCE_TIME stop = AV_NOPTS_VALUE;
+        REFERENCE_TIME avgDuration = AV_NOPTS_VALUE;
+        DXVA2_ExtendedFormat format = {};
+        int flags = 0;
+        bool interlaced = false;
+        bool estimatedStop = false;
+    } m_filterPending;
 
     BOOL m_LAVPinInfoValid = FALSE;
     LAVPinInfo m_LAVPinInfo;

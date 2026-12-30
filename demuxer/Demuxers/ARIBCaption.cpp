@@ -93,6 +93,8 @@ void CLAVFDemuxer::ProbeARIB(AVStream *stream, REFERENCE_TIME target)
     if (!probe.Open(m_avFormat->url, stream->id))
         return;
 
+    const int64_t firstPacket = avio_tell(probe.ctx->pb);
+
     // MPEG-TS uses a wrapping 90 kHz clock. The byte position is only a search hint.
     const int64_t targetPTS = ConvertRTToTimestamp(target, 1, 90000);
     auto copyPacket = [stream](const AVPacket &src, REFERENCE_TIME time) {
@@ -117,8 +119,22 @@ void CLAVFDemuxer::ProbeARIB(AVStream *stream, REFERENCE_TIME target)
     for (int window : {8, 48, 160, 320, maxWindow})
     {
         const int64_t start = std::max<int64_t>(0, position - window * MiB);
-        if (!metadata && av_seek_frame(probe.ctx, -1, start, AVSEEK_FLAG_BYTE) < 0)
-            return;
+        // Reserve extra time only for a long search that is making progress.
+        // The 320 and 512 MiB passes can each add 500 ms to the original
+        // deadline. Never renew it from the current time or relax the byte cap.
+        if (window >= 320 && anchor >= 0 && tailManagement)
+            probe.deadline += 500;
+
+        if (!metadata)
+        {
+            if (av_seek_frame(probe.ctx, -1, start, AVSEEK_FLAG_BYTE) < 0)
+                return;
+            // FFmpeg byte seeks can report success even if avio_seek failed.
+            // A seek to zero may legitimately clamp to the first TS packet.
+            const int64_t actual = avio_tell(probe.ctx->pb);
+            if (actual < 0 || probe.ctx->pb->error < 0 || actual != std::max<int64_t>(start, firstPacket))
+                return;
+        }
 
         std::unique_ptr<Packet> management, statement;
         ARIB::PacketInfo current;

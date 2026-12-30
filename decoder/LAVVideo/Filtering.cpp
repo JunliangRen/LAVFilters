@@ -48,11 +48,17 @@ void CLAVVideo::ResetFilterGraph()
     m_filterBpp = 0;
     m_filterDeintMode = SWDeintMode_None;
     m_filterDeintOutput = DeintOutput_FramePerField;
-    memset(&m_FilterPrevFrame, 0, sizeof(m_FilterPrevFrame));
+    m_filterPending = {};
 }
 
-HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
+HRESULT CLAVVideo::Filter(LAVFrame *pFrame, bool estimatedStop)
 {
+    if (!pFrame)
+    {
+        ResetFilterGraph();
+        return E_OUTOFMEMORY;
+    }
+
     int ret = 0;
     BOOL bFlush = pFrame->flags & LAV_FRAME_FLAG_FLUSH;
     const auto deintMode = (LAVSWDeintModes)m_settings.SWDeintMode;
@@ -95,10 +101,12 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 
             const AVFilter *buffersrc = avfilter_get_by_name("buffer");
             const AVFilter *buffersink = avfilter_get_by_name("buffersink");
-            AVFilterInOut *outputs = avfilter_inout_alloc();
-            AVFilterInOut *inputs = avfilter_inout_alloc();
-
             m_pFilterGraph = avfilter_graph_alloc();
+            if (!m_pFilterGraph || !buffersrc || !buffersink || ff_pixfmt == AV_PIX_FMT_NONE)
+            {
+                ResetFilterGraph();
+                goto deliver;
+            }
 
             av_opt_set(m_pFilterGraph, "thread_type", "slice", AV_OPT_SEARCH_CHILDREN);
             av_opt_set_int(m_pFilterGraph, "threads", FFMAX(1, av_cpu_count() / 2), AV_OPT_SEARCH_CHILDREN);
@@ -115,7 +123,7 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             if (ret < 0)
             {
                 DbgLog((LOG_TRACE, 10, L"::Filter()(init) Creating the input buffer filter failed with code %d", ret));
-                avfilter_graph_free(&m_pFilterGraph);
+                ResetFilterGraph();
                 goto deliver;
             }
 
@@ -125,19 +133,24 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             if (ret < 0)
             {
                 DbgLog((LOG_TRACE, 10, L"::Filter()(init) Creating the buffer sink filter failed with code %d", ret));
-                avfilter_free(m_pFilterBufferSrc);
-                m_pFilterBufferSrc = nullptr;
-                avfilter_graph_free(&m_pFilterGraph);
+                ResetFilterGraph();
                 goto deliver;
             }
 
             /* Endpoints for the filter graph. */
-            outputs->name = av_strdup("in");
+            AVFilterInOut *outputs = avfilter_inout_alloc();
+            AVFilterInOut *inputs = avfilter_inout_alloc();
+            if (!outputs || !inputs || !(outputs->name = av_strdup("in")) || !(inputs->name = av_strdup("out")))
+            {
+                avfilter_inout_free(&outputs);
+                avfilter_inout_free(&inputs);
+                ResetFilterGraph();
+                goto deliver;
+            }
             outputs->filter_ctx = m_pFilterBufferSrc;
             outputs->pad_idx = 0;
             outputs->next = nullptr;
 
-            inputs->name = av_strdup("out");
             inputs->filter_ctx = m_pFilterBufferSink;
             inputs->pad_idx = 0;
             inputs->next = nullptr;
@@ -157,17 +170,20 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             else
                 ASSERT(0);
 
-            if ((ret = avfilter_graph_parse_ptr(m_pFilterGraph, args, &inputs, &outputs, nullptr)) < 0)
+            ret = avfilter_graph_parse_ptr(m_pFilterGraph, args, &inputs, &outputs, nullptr);
+            avfilter_inout_free(&inputs);
+            avfilter_inout_free(&outputs);
+            if (ret < 0)
             {
                 DbgLog((LOG_TRACE, 10, L"::Filter()(init) Parsing the graph failed with code %d", ret));
-                avfilter_graph_free(&m_pFilterGraph);
+                ResetFilterGraph();
                 goto deliver;
             }
 
             if ((ret = avfilter_graph_config(m_pFilterGraph, nullptr)) < 0)
             {
                 DbgLog((LOG_TRACE, 10, L"::Filter()(init) Configuring the graph failed with code %d", ret));
-                avfilter_graph_free(&m_pFilterGraph);
+                ResetFilterGraph();
                 goto deliver;
             }
 
@@ -187,12 +203,19 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             }
         }
 
+        FilterPicture picture = m_filterPending;
         AVFrame *in_frame = nullptr;
         BOOL refcountedFrame = (m_Decoder.HasThreadSafeBuffers() == S_OK);
         // When flushing, we feed a NULL frame
         if (!bFlush)
         {
             in_frame = av_frame_alloc();
+            if (!in_frame)
+            {
+                ReleaseFrame(&pFrame);
+                ResetFilterGraph();
+                return E_OUTOFMEMORY;
+            }
 
             for (int i = 0; i < 4; i++)
             {
@@ -211,6 +234,13 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             if (refcountedFrame)
             {
                 AVBufferRef *pFrameBuf = av_buffer_create(nullptr, 0, lav_free_lavframe, pFrame, 0);
+                if (!pFrameBuf)
+                {
+                    av_frame_free(&in_frame);
+                    ReleaseFrame(&pFrame);
+                    ResetFilterGraph();
+                    return E_OUTOFMEMORY;
+                }
                 const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)in_frame->format);
                 int planes = (in_frame->format == AV_PIX_FMT_NV12) ? 2 : desc->nb_components;
 
@@ -220,31 +250,40 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
                     int plane_size = (in_frame->height >> h_shift) * in_frame->linesize[i];
 
                     AVBufferRef *planeRef = av_buffer_ref(pFrameBuf);
-                    in_frame->buf[i] = av_buffer_create(in_frame->data[i], plane_size, lav_unref_frame, planeRef,
-                                                        AV_BUFFER_FLAG_READONLY);
+                    if (planeRef)
+                        in_frame->buf[i] = av_buffer_create(in_frame->data[i], plane_size, lav_unref_frame, planeRef,
+                                                            AV_BUFFER_FLAG_READONLY);
+                    if (!in_frame->buf[i])
+                    {
+                        // The shared buffer owns pFrame, including on partial setup.
+                        av_buffer_unref(&planeRef);
+                        av_buffer_unref(&pFrameBuf);
+                        av_frame_free(&in_frame);
+                        ResetFilterGraph();
+                        return E_OUTOFMEMORY;
+                    }
                 }
                 av_buffer_unref(&pFrameBuf);
             }
 
-            m_FilterPrevFrame = *pFrame;
-            memset(m_FilterPrevFrame.data, 0, sizeof(m_FilterPrevFrame.data));
-            memset(m_FilterPrevFrame.stereo, 0, sizeof(m_FilterPrevFrame.stereo));
-            m_FilterPrevFrame.destruct = nullptr;
-            m_FilterPrevFrame.priv_data = nullptr;
-            m_FilterPrevFrame.side_data = nullptr;
-            m_FilterPrevFrame.side_data_count = 0;
-            m_FilterPrevFrame.direct = false;
-            m_FilterPrevFrame.direct_lock = nullptr;
-            m_FilterPrevFrame.direct_unlock = nullptr;
+            // For inferred durations, prefer the next presentation timestamp.
+            // A large timestamp jump should not extend a picture across a gap.
+            if (picture.estimatedStop && pFrame->rtStart > picture.start &&
+                pFrame->rtStart - picture.start <= REF_SECOND_MULT)
+                picture.stop = pFrame->rtStart;
+
+            m_filterPending = {pFrame->rtStart, pFrame->rtStop, pFrame->avgFrameDuration, pFrame->ext_format,
+                               pFrame->flags, pFrame->interlaced != 0, estimatedStop};
+            if (estimatedStop && pFrame->durationHint > 1 && pFrame->durationHint <= REF_SECOND_MULT &&
+                pFrame->rtStart <= INT64_MAX - pFrame->durationHint)
+                m_filterPending.stop = pFrame->rtStart + pFrame->durationHint;
         }
-        else if (!m_FilterPrevFrame.height)
+        else if (picture.start == AV_NOPTS_VALUE)
         {
             ReleaseFrame(&pFrame);
             ResetFilterGraph();
             return S_OK;
         }
-        // The flush sentinel never owns the previous input's buffers or side data.
-        const LAVFrame *properties = bFlush ? &m_FilterPrevFrame : pFrame;
 
         if ((ret = av_buffersrc_write_frame(m_pFilterBufferSrc, in_frame)) < 0)
         {
@@ -259,46 +298,54 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
         const BOOL bFramePerField = (m_filterDeintOutput == DeintOutput_FramePerField);
 
         AVFrame *out_frame = av_frame_alloc();
-        HRESULT hrDeliver = S_OK;
-        REFERENCE_TIME previousPts = AV_NOPTS_VALUE;
+        HRESULT hrDeliver = out_frame ? S_OK : E_OUTOFMEMORY;
+        bool secondField = false;
         while (SUCCEEDED(hrDeliver) && ((ret = av_buffersink_get_frame(m_pFilterBufferSink, out_frame)) >= 0))
         {
             LAVFrame *outFrame = nullptr;
-            AllocateFrame(&outFrame);
-
-            REFERENCE_TIME rtDuration = properties->rtStop - properties->rtStart;
-            if (bFramePerField)
-                rtDuration >>= 1;
+            hrDeliver = AllocateFrame(&outFrame);
+            if (FAILED(hrDeliver))
+                break;
+            outFrame->priv_data = av_frame_alloc();
+            if (!outFrame->priv_data)
+            {
+                ReleaseFrame(&outFrame);
+                hrDeliver = E_OUTOFMEMORY;
+                break;
+            }
 
             // Copy most settings over
             AVPixelFormatMapping map = getFFToLAVPixFmtMapping((AVPixelFormat)out_frame->format);
             ASSERT(map.conversion == false);
             outFrame->format = map.lavpixfmt;
-            outFrame->bpp = map.bpp;
+            outFrame->bpp = m_filterBpp;
             outFrame->sw_format = outFrame->format;
-            outFrame->bpp = properties->bpp;
-            outFrame->ext_format = properties->ext_format;
-            outFrame->avgFrameDuration = properties->avgFrameDuration;
-            outFrame->flags = properties->flags;
+            outFrame->ext_format = picture.format;
+            outFrame->avgFrameDuration = picture.avgDuration;
+            outFrame->flags = picture.flags;
 
             outFrame->width = out_frame->width;
             outFrame->height = out_frame->height;
             outFrame->aspect_ratio = out_frame->sample_aspect_ratio;
             outFrame->tff = !!(out_frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST);
 
-            REFERENCE_TIME pts = av_rescale(out_frame->pts, m_pFilterBufferSink->inputs[0]->time_base.num * 10000000LL,
-                                            m_pFilterBufferSink->inputs[0]->time_base.den);
-            // When draining a single picture, the deinterlacer has no next PTS
-            // to interpolate from and can return both fields at the input PTS.
-            if (bFlush && bFramePerField && rtDuration > 0 && pts == properties->rtStart && pts == previousPts)
-                pts += rtDuration;
-            previousPts = pts;
-
-            outFrame->rtStart = pts;
-            outFrame->rtStop = pts + rtDuration;
-
+            // The graph emits the previous picture, including at EOF. Split
+            // that picture's own interval at a shared boundary. Progressive
+            // pictures pass through once even in double-rate mode.
+            outFrame->rtStart = picture.start;
+            outFrame->rtStop = picture.stop;
             if (bFramePerField)
             {
+                if (picture.interlaced)
+                {
+                    const REFERENCE_TIME midpoint = picture.stop - (picture.stop - picture.start) / 2;
+                    if (secondField)
+                        outFrame->rtStart = midpoint;
+                    else
+                        outFrame->rtStop = midpoint;
+                    secondField = true;
+                }
+                // Keep the negotiated rate stable across mixed content.
                 if (outFrame->avgFrameDuration != AV_NOPTS_VALUE)
                     outFrame->avgFrameDuration /= 2;
             }
@@ -310,7 +357,6 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             }
 
             outFrame->destruct = avfilter_free_lav_buffer;
-            outFrame->priv_data = av_frame_alloc();
             av_frame_move_ref((AVFrame *)outFrame->priv_data, out_frame);
 
             hrDeliver = DeliverToRenderer(outFrame);
@@ -322,8 +368,8 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
         av_frame_free(&in_frame);
         av_frame_free(&out_frame);
 
-        // We EOF'ed the graph, need to close it
-        if (bFlush)
+        // Never let a rejected field carry over into a later input.
+        if (bFlush || FAILED(hrDeliver))
             ResetFilterGraph();
 
         return hrDeliver;
