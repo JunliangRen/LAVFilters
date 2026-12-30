@@ -57,7 +57,6 @@ CLAVVideo::CLAVVideo(LPUNKNOWN pUnk, HRESULT *phr)
     ASSERT(SUCCEEDED(*phr));
 
     memset(&m_LAVPinInfo, 0, sizeof(m_LAVPinInfo));
-    memset(&m_FilterPrevFrame, 0, sizeof(m_FilterPrevFrame));
     memset(&m_SideData, 0, sizeof(m_SideData));
 
     LoadSettings();
@@ -78,10 +77,7 @@ CLAVVideo::~CLAVVideo()
     ReleaseLastSequenceFrame();
     m_Decoder.Close();
 
-    if (m_pFilterGraph)
-        avfilter_graph_free(&m_pFilterGraph);
-    m_pFilterBufferSrc = nullptr;
-    m_pFilterBufferSink = nullptr;
+    ResetFilterGraph();
 
     if (m_SubtitleConsumer)
         m_SubtitleConsumer->DisconnectProvider();
@@ -911,13 +907,31 @@ HRESULT CLAVVideo::SetMediaType(PIN_DIRECTION dir, const CMediaType *pmt)
     return __super::SetMediaType(dir, pmt);
 }
 
+HRESULT CLAVVideo::DrainDecoder()
+{
+    m_decoderFlushed = false;
+    m_hrDeliver = S_OK;
+    const HRESULT decode = m_Decoder.EndOfStream();
+    if (FAILED(m_hrDeliver) || FAILED(decode))
+    {
+        ResetFilterGraph();
+        return FAILED(m_hrDeliver) ? m_hrDeliver : decode;
+    }
+    return m_pFilterGraph ? Filter(GetFlushFrame()) : S_OK;
+}
+
 HRESULT CLAVVideo::EndOfStream()
 {
     DbgLog((LOG_TRACE, 1, L"EndOfStream, flushing decoder"));
     CAutoLock cAutoLock(&m_csReceive);
 
-    m_Decoder.EndOfStream();
-    Filter(GetFlushFrame());
+    const HRESULT hr = DrainDecoder();
+    if (FAILED(hr))
+    {
+        if (!m_bFlushing)
+            NotifyEvent(EC_ERRORABORT, hr, 0);
+        return hr;
+    }
 
     if (m_pCCOutputPin)
         m_pCCOutputPin->DeliverEndOfStream();
@@ -931,8 +945,13 @@ HRESULT CLAVVideo::EndOfSegment()
     DbgLog((LOG_TRACE, 1, L"EndOfSegment, flushing decoder"));
     CAutoLock cAutoLock(&m_csReceive);
 
-    m_Decoder.EndOfStream();
-    Filter(GetFlushFrame());
+    const HRESULT hr = DrainDecoder();
+    if (FAILED(hr))
+    {
+        if (!m_bFlushing)
+            NotifyEvent(EC_ERRORABORT, hr, 0);
+        return hr;
+    }
 
     // Forward the EndOfSegment call downstream
     if (m_pOutput != NULL && m_pOutput->IsConnected())
@@ -966,12 +985,8 @@ HRESULT CLAVVideo::EndFlush()
     DbgLog((LOG_TRACE, 1, L"::EndFlush"));
     CAutoLock cAutoLock(&m_csReceive);
 
-    ReleaseLastSequenceFrame();
-
-    if (m_dwDecodeFlags & LAV_VIDEO_DEC_FLAG_DVD)
-    {
-        PerformFlush();
-    }
+    // A source can resume after EndFlush without sending NewSegment.
+    PerformFlush();
 
     HRESULT hr = __super::EndFlush();
 
@@ -1006,15 +1021,16 @@ HRESULT CLAVVideo::PerformFlush()
     CAutoLock cAutoLock(&m_csReceive);
 
     ReleaseLastSequenceFrame();
-    m_Decoder.Flush();
+    if (m_pFilterGraph)
+        ResetFilterGraph();
+
+    // EndFlush and NewSegment commonly arrive together. Some software
+    // decoders reopen the codec on flush, so discard the queue only once.
+    if (!m_decoderFlushed)
+        m_decoderFlushed = SUCCEEDED(m_Decoder.Flush());
 
     m_bInDVDMenu = FALSE;
-
-    if (m_pFilterGraph)
-        avfilter_graph_free(&m_pFilterGraph);
-
     m_rtPrevStart = m_rtPrevStop = 0;
-    memset(&m_FilterPrevFrame, 0, sizeof(m_FilterPrevFrame));
 
     return S_OK;
 }
@@ -1079,9 +1095,8 @@ HRESULT CLAVVideo::BreakConnect(PIN_DIRECTION dir)
     DbgLog((LOG_TRACE, 10, L"::BreakConnect"));
     if (dir == PINDIR_INPUT)
     {
-        if (m_pFilterGraph)
-            avfilter_graph_free(&m_pFilterGraph);
-
+        ResetFilterGraph();
+        m_decoderFlushed = false;
         m_Decoder.Close();
         m_X264Build = -1;
     }
@@ -1754,10 +1769,7 @@ HRESULT CLAVVideo::Receive(IMediaSample *pIn)
         if (mt != m_pInput->CurrentMediaType() || !(m_dwDecodeFlags & LAV_VIDEO_DEC_FLAG_DVD))
         {
             DbgLog((LOG_TRACE, 10, L"::Receive(): Input sample contained media type, dynamic format change..."));
-            m_Decoder.EndOfStream();
-            hr = Filter(GetFlushFrame());
-            if (FAILED(m_hrDeliver))
-                return m_hrDeliver;
+            hr = DrainDecoder();
             if (FAILED(hr))
                 return hr;
 
@@ -1776,6 +1788,7 @@ HRESULT CLAVVideo::Receive(IMediaSample *pIn)
         return S_OK;
     }
 
+    m_decoderFlushed = false;
     hr = m_Decoder.Decode(pIn);
     if (FAILED(hr))
         return hr;
@@ -1886,7 +1899,13 @@ HRESULT CLAVVideo::DeDirectFrame(LAVFrame *pFrame, bool bDisableDirectMode)
 STDMETHODIMP_(LAVFrame *) CLAVVideo::GetFlushFrame()
 {
     LAVFrame *pFlushFrame = nullptr;
-    AllocateFrame(&pFlushFrame);
+    const HRESULT hr = AllocateFrame(&pFlushFrame);
+    if (FAILED(hr))
+    {
+        // DecodeManager can absorb decoder errors during hardware fallback.
+        m_hrDeliver = hr;
+        return nullptr;
+    }
     pFlushFrame->flags |= LAV_FRAME_FLAG_FLUSH;
     pFlushFrame->rtStart = INT64_MAX;
     pFlushFrame->rtStop = INT64_MAX;
@@ -1895,16 +1914,22 @@ STDMETHODIMP_(LAVFrame *) CLAVVideo::GetFlushFrame()
 
 STDMETHODIMP CLAVVideo::Deliver(LAVFrame *pFrame)
 {
+    if (!pFrame)
+    {
+        m_hrDeliver = E_OUTOFMEMORY;
+        return m_hrDeliver;
+    }
+
     // Out-of-sequence flush event to get all frames delivered,
     // only triggered by decoders when they are already "empty"
     // so no need to flush the decoder here
     if (pFrame->flags & LAV_FRAME_FLAG_FLUSH)
     {
         DbgLog((LOG_TRACE, 10, L"Decoder triggered a flush..."));
-        Filter(GetFlushFrame());
-
-        ReleaseFrame(&pFrame);
-        return S_FALSE;
+        HRESULT hr = Filter(pFrame);
+        if (FAILED(hr))
+            m_hrDeliver = hr;
+        return FAILED(hr) ? hr : S_FALSE;
     }
 
     if (m_bFlushing)
@@ -1925,7 +1950,8 @@ STDMETHODIMP CLAVVideo::Deliver(LAVFrame *pFrame)
         pFrame->rtStop = AV_NOPTS_VALUE;
     }
 
-    if (pFrame->rtStop == AV_NOPTS_VALUE)
+    const bool estimatedStop = pFrame->rtStop <= pFrame->rtStart;
+    if (estimatedStop)
     {
         REFERENCE_TIME duration = 0;
 
@@ -1936,6 +1962,13 @@ STDMETHODIMP CLAVVideo::Deliver(LAVFrame *pFrame)
         if (pFrame->avgFrameDuration && pFrame->avgFrameDuration != AV_NOPTS_VALUE)
         {
             duration = pFrame->avgFrameDuration;
+        }
+        else if (m_rtAvgTimePerFrame > 0 &&
+                 (m_pFilterGraph || (m_settings.SWDeintMode != SWDeintMode_None && m_Decoder.IsInterlaced(FALSE))))
+        {
+            // The output type can already describe individual fields. An
+            // input without a stop time still needs a full picture interval.
+            duration = m_rtAvgTimePerFrame;
         }
         else if (!duration && decoderDuration)
         {
@@ -1991,11 +2024,14 @@ STDMETHODIMP CLAVVideo::Deliver(LAVFrame *pFrame)
                 return hr;
             }
         }
-        return DeliverToRenderer(pFrame);
+        HRESULT hr = DeliverToRenderer(pFrame);
+        if (FAILED(hr))
+            m_hrDeliver = hr;
+        return hr;
     }
     else
     {
-        HRESULT hr = Filter(pFrame);
+        HRESULT hr = Filter(pFrame, estimatedStop);
         if (FAILED(hr))
             m_hrDeliver = hr;
         return hr;

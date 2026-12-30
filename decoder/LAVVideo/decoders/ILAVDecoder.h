@@ -144,6 +144,7 @@ typedef struct LAVFrame
 
     REFERENCE_TIME rtStart; ///< start time of the frame. unset if AV_NOPTS_VALUE
     REFERENCE_TIME rtStop;  ///< stop time of the frame. unset if AV_NOPTS_VALUE
+    REFERENCE_TIME durationHint; ///< optional packet duration for draining a software filter (0 if unknown)
     int repeat;             ///< repeat frame flag, signals how much the frame should be delayed
 
     AVRational aspect_ratio;         ///< display aspect ratio (unset/invalid if either num or den is 0)

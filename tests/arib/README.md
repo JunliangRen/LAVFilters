@@ -24,8 +24,10 @@ incremental screens, external glyph history and nonterminal timing sequences may
 further data during playback.
 
 The backward search expands from 8 to 512 MiB, joining ranges only at matching management
-groups. The reader checks a 544 MiB byte budget and a one-second deadline during seeks,
-or 32 MiB and 250 ms during language detection. The queue for early PES packets is limited
+groups. Seeks start with a one-second deadline. If a previous range supplied a management
+group to join against, entering the 320 MiB or 512 MiB range adds 500 ms each, up to two
+seconds total. The byte budget stays at 544 MiB. Language detection is limited to 32 MiB
+and 250 ms. The queue for early PES packets is limited
 to five seconds of lead, 256 samples and 1 MiB. Live, network and unrelated custom readers
 use normal packet delivery.
 

@@ -1216,6 +1216,11 @@ send_packet:
 
         pOutFrame->rtStart = rtStart;
         pOutFrame->rtStop = rtStop;
+        // With reordered H.264, packet duration may describe the decode
+        // interval. Keep it only as a fallback for the last filtered picture.
+        if (m_nCodecId == AV_CODEC_ID_H264 && m_bFFReordering && m_pFrame->duration > 1 &&
+            (m_pCallback->GetDecodeFlags() & LAV_VIDEO_DEC_FLAG_LAVSPLITTER))
+            pOutFrame->durationHint = m_pFrame->duration;
 
         AVPixelFormatMapping map = getFFToLAVPixFmtMapping((AVPixelFormat)m_pFrame->format);
         pOutFrame->format = map.lavpixfmt;
@@ -1370,31 +1375,30 @@ send_packet:
         if (bEndOfSequence)
             pOutFrame->flags |= LAV_FRAME_FLAG_END_OF_SEQUENCE;
 
+        // Delivery takes ownership of the frame. Remember the route for the
+        // sequence-end sentinel before the decoder or renderer releases it.
+        const bool hardwareFrame = pOutFrame->format == LAVPixFmt_DXVA2 || pOutFrame->format == LAVPixFmt_D3D11;
         if (pOutFrame->format == LAVPixFmt_DXVA2)
-        {
             pOutFrame->data[0] = m_pFrame->data[4];
+
+        if (hardwareFrame)
             HandleDXVA2Frame(pOutFrame);
-        }
-        else if (pOutFrame->format == LAVPixFmt_D3D11)
-        {
-            HandleDXVA2Frame(pOutFrame);
-        }
         else
-        {
             Deliver(pOutFrame);
-        }
 
         if (bEndOfSequence)
         {
             bEndOfSequence = FALSE;
-            if (pOutFrame->format == LAVPixFmt_DXVA2 || pOutFrame->format == LAVPixFmt_D3D11)
+            LAVFrame *flush = m_pCallback->GetFlushFrame();
+            if (!flush)
             {
-                HandleDXVA2Frame(m_pCallback->GetFlushFrame());
+                av_frame_unref(m_pFrame);
+                return E_OUTOFMEMORY;
             }
+            if (hardwareFrame)
+                HandleDXVA2Frame(flush);
             else
-            {
-                Deliver(m_pCallback->GetFlushFrame());
-            }
+                Deliver(flush);
         }
 
         // increase thread count when flushing
